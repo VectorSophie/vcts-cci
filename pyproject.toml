@@ -1,0 +1,14 @@
+[project]
+name = "vcts-cci"
+version = "0.1.0"
+description = "Self-hosted code reviewer that validates what the model says before you see it"
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = []
+
+[project.scripts]
+cci = "vcts_cci.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
