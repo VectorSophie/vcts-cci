@@ -4,7 +4,11 @@ Cucked Continuous Integration: a self-hosted code reviewer that runs on models y
 
 `cci` takes a git change, adds the definitions and callers the change touches, asks a model for defects, and then tries to throw the answers away. A finding is shown only if the code it quotes exists, it lands on a changed line, and a second pass over the same code agrees. Anything the model did not get to see is listed.
 
-It reviews and prints. It does not post to GitHub, block merges or edit code.
+Expect it to miss most problems. On 25 real pull requests from an external benchmark it found about 7% of the confirmed issues with Qwen4, and roughly three quarters of what it did report was worth reading. A clean result does not mean the change is fine. See [docs/evaluation.md](docs/evaluation.md).
+
+The reviewer prints. It does not post to GitHub, block merges or edit code.
+
+`cci ci` is the other half: it runs a repository's builds and tests in throwaway containers on a VM you own and can report them to GitHub as check runs, without Actions. Running jobs works. Reporting works too, on three repositories since 2026-12-28. See [docs/operations.md](docs/operations.md).
 
 ## Use
 
@@ -17,6 +21,9 @@ cci pr owner/repo#12          # dry run: prints the review payload, sends nothin
 cci feedback 22 false_positive --note "the toggle is meant to use the old value"
 cci status                    # disk, memory, artifacts, running jobs
 cci gc                        # list what can go; --apply removes it
+cci ci run owner/repo main    # queue that commit's jobs by hand
+cci ci work                   # run the queue; publishes nothing
+cci ci status
 ```
 
 Python 3.12 or newer, git, and `gh` for pull requests. No Python dependencies.

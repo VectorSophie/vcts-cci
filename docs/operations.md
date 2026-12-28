@@ -7,6 +7,8 @@ State lives in `~/.local/share/vcts-cci` (`CCI_HOME` or `root` in the config ove
 | `state.sqlite` | reviews, findings, feedback, artifact manifest, jobs |
 | `models/` | GGUF files from `cci fetch` |
 | `repos/` | bare clones for `cci pr` |
+| `ci/` | CI logs, artifacts and fetched commits |
+| `worker/` | the worker VM's ssh key and base image |
 
 ## Disk
 
@@ -25,6 +27,82 @@ Limits: `max_gb`, `reserve_gb`, `repo_cache_gb`, `partial_days`. The defaults of
 | exit code 2 | Some model output was not valid JSON; those files are listed as not reviewed |
 | `not reviewed:` | Files or lines the model never saw, with the reason |
 
+## CI worker
+
+`ops/worker-vm.sh create` makes an Ubuntu 24.04 VM with 8 vCPUs, 32 GB of RAM and 300 GB of thin disk. It needs membership of the `libvirt` and `kvm` groups and no root. It checks the image hash and leaves 100 GB of the host's disk alone. The VM gets a quarter of the normal CPU weight, so other work wins when the host is busy, and gives unused memory back. `destroy` removes it and its disks. It does not start with the host; `virsh -c qemu:///system start cci-worker` does that, and `cci ci serve` waits until it answers.
+
+Then build the default job image: `ssh ... sudo podman build -t localhost/cci-base - < ops/Containerfile`.
+
+Controller config, next to `[limits]`:
+
+```toml
+[worker.main]
+host = "cci@<vm-address>"
+key = "~/.local/share/vcts-cci/worker/id_ed25519"
+cpus = 8
+memory_gb = 28        # leave some for the VM itself
+
+[ci]
+app_id = 12345
+app_key = "~/.config/vcts-cci/app.pem"     # mode 600
+repos = ["owner/name"]                     # nothing else is polled
+```
+
+A repository's jobs are in `.cci/ci.toml`, or in `~/.config/vcts-cci/ci/owner__name.toml` on the controller, which wins. The second place is for trying a migration without touching the repository.
+
+```toml
+[job.test]
+image = "docker.io/library/node:22"   # default: cci-base, close to GitHub's ubuntu-24.04
+profile = "medium"                    # small 1 CPU/2 GB, medium 2/6, large 4/12, xlarge 8/24
+timeout = 20                          # minutes, at most 120
+cache = ["/root/.npm"]
+artifacts = ["dist/*.tar.gz"]
+branches = ["main"]                   # default: all
+run = "npm ci && npm test"
+```
+
+`cci ci run owner/name [REF]` queues by hand and `cci ci work` runs the queue without telling GitHub. `status`, `logs ID` and `cancel ID` do what they say. `cci ci serve` polls and publishes.
+
+| Kept | Limit |
+|---|---|
+| Log of one job | 20 MB, then only the end |
+| All logs | 30 days, 1 GB |
+| Artifact of one job | 500 MB |
+| All artifacts | 7 days, 10 GB |
+| Build caches on the worker | 2 GB each, 40 GB, least recently used go first |
+| Images on the worker | pruned when less than 100 GB is free |
+| Container, network, checkout | removed after each job, and swept every ten minutes |
+
+A worker with less than 30 GB free gets no jobs.
+
+### GitHub App
+
+Create it at `https://github.com/settings/apps/new?name=vcts-cci&public=false&webhook_active=false&checks=write&contents=read&metadata=read`, generate a private key, install the App on the chosen repositories only, and put the id and key path in the config. Uninstalling it or deleting the key revokes everything.
+
+`ops/cci.service` is a user unit for `cci ci serve`. Copy it to `~/.config/systemd/user/`, then `systemctl --user enable --now cci`. It needs `loginctl enable-linger` to run while you are logged out. For the VM to return after a reboot, run `virsh -c qemu:///system autostart cci-worker` and `virsh -c qemu:///system pool-autostart cci`. To stop everything: `systemctl --user disable --now cci`. The configuration is read at start, so restart the unit after changing `repos`.
+
+### Moving a repository
+
+1. Write its jobs on the controller side and run them by hand until they agree with GitHub on the same commits, including one commit that should fail.
+2. Add it to `repos`. Both systems now report. Leave the workflows alone.
+3. After about two weeks or twenty commits without a disagreement, move the job file into the repository and change the Linux jobs' trigger to `workflow_dispatch`. Keep the file.
+4. To go back, restore the trigger and take the repository out of `repos`.
+
+What stays on GitHub: Windows and macOS builds, ARM, anything with signing or publishing secrets, Pages, scheduled jobs that push commits, and all releases. Public repositories have free hosted runners, so private ones go first.
+
+| Public repository | Linux checks | Notes |
+|---|---|---|
+| vcts-dsh, anatomiae, upstage-cli, hgit-native, vcts-rayui | run here, see `docs/evaluation.md` | the last three keep Windows, macOS or release jobs on GitHub |
+| git-next, hgit, talkfish, Storytime | should move easily | plain test commands, not tried |
+| y3, gachaos, atermon, Ten-Till-Dark | movable | need an OCaml or Rust image, WebKit packages or a browser; not tried |
+| codyssey-exchange | needs work | wants a Postgres service beside the job |
+| VectorSophie.github.io, korean-agent-bench, codyssey-b7-1 | needs work | build or run Docker images inside the job |
+| customsay, yisangsay-independent, arspaint | stay | releases, Windows, macOS, snaps, signing |
+| VectorSophie | stay | scheduled commits with a write token |
+| forks of other projects | stay | upstream's workflows |
+
 ## Not built
 
-There is no timer, no training job and no posting to GitHub. Before nightly training is switched on it needs, at least: a lock and job record as `Store.job` has now, a stop time inside the 00:00 to 06:00 KST window, a GPU reservation through the host's existing queue, a promotion gate on held-out cases, and a rollback that has been exercised.
+CI has no services beside a job, no Docker inside a job, no matrix and no dependencies between jobs. The reviewer does not run as a check yet and does not post to GitHub.
+
+There is no timer and no training job. Before nightly training is switched on it needs, at least: a lock and job record as `Store.job` has now, a stop time inside the 00:00 to 06:00 KST window, a GPU reservation through the host's existing queue, a promotion gate on held-out cases, and a rollback that has been exercised.

@@ -69,6 +69,30 @@ This does not show that distillation hurt it: plain Qwen3-4B was not run, and th
 
 The 15 bugs were buried among 64 kB of unrelated new files, about 27,000 prompt tokens. With a budget of 16,000 tokens per call Qwen4 found 15/15. At 6,000 the half that finished in time was 7/7 and slower. An earlier version skipped files larger than the budget; this test exposed it.
 
+## External benchmark: ReviewBench
+
+The 25 test pull requests of `review-bench/ReviewBench` (commit 64281f3) hold 342 confirmed findings. `bench/reviewbench.py` runs `cci` with cross-file context and a 16,000-token budget over all of them, then matches findings with the benchmark's own prompt.
+
+| Model | Second look | Findings | Match a confirmed one | Recall | 95% interval |
+|---|---|---|---|---|---|
+| Qwen3.5-4B Q4_K_M | off | 65 | 2 | 0.006 | 0.000 to 0.016 |
+| Qwen3.5-4B Q4_K_M | on | 15 | 0 | 0.000 | |
+| Qwen4 | off | 67 and 91 | 27 and 30 | 0.070 and 0.085 | 0.033 to 0.130 |
+| Qwen4 | on | 42 and 31 | 24 and 20 | 0.067 and 0.061 | 0.028 to 0.114 |
+
+Qwen4 has two runs per row, the 4B one. The intervals resample pull requests.
+
+**The planted bugs badly overstated both models.** Qwen4 finds 0.96 of them and about 0.07 of these. The 4B finds 0.73 and almost nothing here. `bench/cases.py` is still useful for catching regressions, but not for predicting real use.
+
+- What `cci` with Qwen4 does report is mostly sound. Of the 18 unmatched findings in one run with the second look, Claude judged 8 right, 4 true but trivial and 6 wrong or unsupported. With the 24 matches that makes about 32 of 42 worth reading.
+- The second look cut unmatched findings from 40 and 61 to 18 and 11, at almost no cost in recall for Qwen4. For the 4B it removed both correct findings, so a 4B should not check its own work.
+- Low recall is partly by design. The prompt asks only for defects, while 52% of the benchmark is low severity and a third is about tests, documentation, maintainability and similar. But Qwen4 also finds only 10 to 17 of the 127 correctness bugs and 1 of 27 security ones.
+- It stops early. Qwen4 returned no finding for 14 and 15 of the 25 pull requests, all of which have confirmed ones. Four runs together found 45 different findings against 21 to 29 in any one, so repeated passes are the cheapest thing to try next.
+
+Limits: Qwen4 was its own judge for matching. Of 12 matches read by hand, 10 were right, so recall may be slightly overstated. The official scoring also classifies unmatched findings with a much larger model; that was not done, and these numbers cannot be compared with the leaderboard. The pull requests are public, so either model may have seen the code. For one 408-file pull request the 4B needed a longer context than first configured, and dropped connections were retried.
+
+That pull request also took `cci` 109 seconds just to gather context, before any model call.
+
 ## Real code
 
 **False alarms.** The last five or so commits of eight repositories, about 680,000 prompt tokens. The first pass showed two findings and a rerun of one repository showed a third. All three were wrong when checked against the code. The first is now rejected by the full-quote rule. The other two were a prefix stripped in a helper that was not in context, and a toggle read as a bug.
@@ -99,6 +123,43 @@ The package reached 77 to 81 °C in these short runs. Repeating a prompt saved l
 
 The iGPU is slower than the CPU, so local profiles use the CPU. A 2B model is too slow and too weak for reviews on this laptop. Remote Qwen4 is the default.
 
+## CI
+
+Measured on 2026-12-27 in the worker VM, running the Linux jobs of public repositories on commits GitHub had also tested. Test counts were compared, not just the result.
+
+| Job | GitHub | Here | Tests |
+|---|---|---|---|
+| vcts-dsh offline | 150 s | 152 s | 71 of GitHub's 72 passes; one check skips without jinja2 |
+| upstage-cli test | 40 s | 78 s | same, 963 passed and 2 skipped |
+| hgit-native Linux | 27 s | 53 s, 10 s with a warm cache | same, 19 packages |
+| anatomiae | 9 s | 20 s, 10 s with a warm cache | same, 96 passed and 37 skipped |
+| vcts-rayui Linux / sanitizers / mingw | 123 / 64 / 83 s | 86 / 86 / 99 s | same, 6 and 6 |
+
+Times are single runs with other jobs beside them. Downloads are the main cost: the host's connection tops out near 6 MB/s.
+
+**Commits that should fail.** Of seven commits GitHub had marked as failed, four failed here at the same kind of step. One failed on GitHub only on Windows and passes on Linux in both places. One passed here and in GitHub's push run, and failed only in GitHub's merge with the base branch, which `cci` does not test. One passed because its failing test needs Chrome and skipped itself; the image has Chrome now.
+
+Four private repositories that Actions refuses to start for billing reasons were also run. Two of their five Linux jobs passed. Of the other three, two found build or lint errors in current code and one a missing test file.
+
+**Hostile jobs.** Each was stopped by the limit it aimed at:
+
+| Job | Result |
+|---|---|
+| Allocates 6 GB with 2 allowed | killed, and the note says why |
+| Starts 3,000 processes | refused at 512 |
+| Writes 20 GB with 10 allowed | disk full at 10 GB |
+| Sleeps past its timeout | stopped after 1 minute |
+| Prints 200 MB | log kept at 20 MB |
+| Connects to the host, its LAN, its VPN and its model server | all closed; the internet is open. The host itself could reach the ones that were listening |
+| Changes a cache from an untrusted run | next run still sees the trusted version |
+| Controller killed during a job | job queued again and finished |
+
+**Mistakes these runs exposed.** The VM's disk wrote 84 MB/s with libvirt's default cache mode and 1.4 GB/s with `cache=none,io=native`. Podman's DNS helper lost lookups in 9 of 24 jobs when others started or stopped; without it 48 of 48 were clean. Shallow history was packed so that `git log` failed inside jobs.
+
+**On GitHub, 2026-12-28.** A pushed commit in a public repository was noticed, run and reported through the App with no manual step: the check started 49 s after the commit (Actions: 10 s) and took 15 s (Actions: 9 s), with the same 96 passed and 37 skipped. Two private repositories that Actions refuses to start got their first checks, one passing in 237 s and one failing on a real lint error; those two were queued by hand, not by a push. Killed with `kill -9` while idle, the service was back after 31 s.
+
+Not tested: a host reboot, a second worker, a full worker disk, days of continuous use.
+
 ## Not measured
 
-KV-cache size, sustained thermals, SYCL, WebGPU, GPU speed of the small models, prompt-injection resistance beyond one case (missed in 2 of 5 diff-only runs, caught in all 5 with cross-file context), severity accuracy, and any external benchmark.
+KV-cache size, sustained thermals, SYCL, WebGPU, GPU speed of the small models, prompt-injection resistance beyond one case (missed in 2 of 5 diff-only runs, caught in all 5 with cross-file context), severity accuracy, the `static` and `rules` contexts, and ReviewBench's other 194 pull requests.

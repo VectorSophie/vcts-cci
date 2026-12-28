@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import context, diff, github, review
+from . import app, ci, context, diff, github, review
 from .model import serve
 from .store import GB, LABELS, Store, config_path, load_config, mem_available
 
@@ -146,6 +146,43 @@ def cmd_fetch(a, cfg, store):
     print(dest)
 
 
+def cmd_ci(a, cfg, store):
+    conf = cfg.get("ci", {})
+    gh = app.App(conf["app_id"], conf["app_key"]) if conf.get("app_id") else None
+    source = app.Source(store, gh)
+    c = ci.Controller(store, source, gh.report if gh else None)
+    if a.do == "serve":
+        if not gh:
+            raise SystemExit("serve needs app_id and app_key under [ci]; see docs/operations.md")
+        c.loop(app.poller(gh, source, conf.get("repos", [])), conf.get("poll_seconds", 60))
+    elif a.do == "work":
+        c.loop(until_idle=True)
+        a.id = None
+        return ci_status(c, a)
+    elif a.do == "run":
+        if not c.workers:
+            raise SystemExit(f"no [worker.NAME] in {config_path()}")
+        head = github.gh(f"repos/{a.repo}/commits/{a.ref}")["sha"]
+        jobs = source.spec(a.repo, head)
+        if not jobs:
+            raise SystemExit(f"{a.repo} has no .cci/ci.toml at {a.ref}, and there is none in {config_path().with_name('ci')}")
+        ids = c.submit(a.repo, head, a.ref, "manual", jobs, trusted=a.trust, only=a.job)
+        print(f"queued {', '.join(map(str, ids)) or 'nothing'} for {a.repo}@{head[:10]}")
+    elif a.do == "logs":
+        print(c.log(a.id))
+    elif a.do == "cancel":
+        c.cancel(a.id)
+    else:
+        return ci_status(c, a)
+
+
+def ci_status(c, a):
+    for r in reversed(c.q("SELECT * FROM ci ORDER BY id DESC LIMIT 20")):
+        wait, took = (r["started"] or time.time()) - r["queued"], (r["ended"] or time.time()) - r["started"] if r["started"] else 0
+        print(f"{r['id']:5} {r['repo']}@{r['sha'][:8]} {r['name']:18} {json.loads(r['spec']).get('profile', '-'):7} "
+              f"{r['conclusion'] or r['state']:10} waited {wait:4.0f} s, ran {took:4.0f} s  {r['note'] or ''}{'  artifact ' + r['artifact'] if r['artifact'] else ''}")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="cci", description="Review a change with a local or self-hosted model.")
     s = p.add_subparsers(dest="cmd", required=True)
@@ -177,6 +214,19 @@ def main(argv=None):
     m.set_defaults(fn=cmd_fetch)
     m.add_argument("url")
     m.add_argument("sha256")
+    n = s.add_parser("ci", help="run repository jobs on worker VMs").add_subparsers(dest="do", required=True)
+    n.add_parser("serve", help="poll GitHub, run jobs, publish check runs")
+    n.add_parser("work", help="run what is queued, then exit; publishes nothing")
+    n.add_parser("status", help="the last 20 jobs")
+    x = n.add_parser("run", help="queue jobs for a commit by hand")
+    x.add_argument("repo", help="owner/name")
+    x.add_argument("ref", nargs="?", default="HEAD")
+    x.add_argument("--job")
+    x.add_argument("--trust", action="store_true", help="let this run write the build cache")
+    for name in ("logs", "cancel"):
+        n.add_parser(name).add_argument("id", type=int)
+    for q in n.choices.values():
+        q.set_defaults(fn=cmd_ci)
     a = p.parse_args(argv)
     cfg = load_config()
     return a.fn(a, cfg, Store(cfg))

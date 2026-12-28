@@ -1,0 +1,18 @@
+# localhost/cci-base: the default job image. Close to a GitHub ubuntu-24.04 runner for what the migrated workflows use.
+FROM docker.io/library/ubuntu:24.04
+LABEL cci.keep=1
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      build-essential ca-certificates clang clang-tidy cmake cppcheck curl file git gzip jq libssl-dev ninja-build openssl pkg-config \
+      procps python3 python3-pip python3-venv shellcheck sudo tar unzip util-linux wget xauth xvfb xz-utils zip zstd \
+      dbus dbus-x11 fonts-noto-cjk libdbus-1-dev libgl1-mesa-dev libx11-dev libxcursor-dev libxi-dev libxinerama-dev libxrandr-dev \
+      mingw-w64 python3-dbus python3-gi \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -m -s /bin/bash runner && echo 'runner ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/runner \
+ && curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin UV_NO_MODIFY_PATH=1 sh \
+ && curl --proto '=https' -LsSf https://sh.rustup.rs | env RUSTUP_HOME=/opt/rust CARGO_HOME=/opt/rust sh -s -- -yq --no-modify-path --profile minimal -c clippy,rustfmt \
+ && chown -R runner /opt/rust
+# GitHub's runner has Node and Chrome too. Without Chrome, one project's browser tests skipped themselves and still passed.
+COPY --from=docker.io/library/node:22 /usr/local /usr/local
+RUN curl -fsSLo /tmp/c.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb \
+ && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /tmp/c.deb && rm -rf /tmp/c.deb /var/lib/apt/lists/*
+ENV RUSTUP_HOME=/opt/rust PATH=/opt/rust/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

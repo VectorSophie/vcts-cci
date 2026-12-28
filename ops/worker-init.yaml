@@ -1,0 +1,39 @@
+#cloud-config
+hostname: cci-worker
+users:
+  - name: cci
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys: ["@KEY@"]
+ssh_pwauth: false
+disable_root: true
+# The second disk holds every job, image and cache. Project quotas give each container its own disk limit.
+fs_setup:
+  - {device: /dev/vdb, filesystem: xfs, label: cci}
+mounts:
+  - [LABEL=cci, /srv, xfs, "defaults,pquota,discard,nofail", "0", "2"]
+package_update: true
+packages: [podman, xfsprogs, unattended-upgrades]
+write_files:
+  - path: /etc/containers/storage.conf
+    content: |
+      [storage]
+      driver = "overlay"
+      graphroot = "/srv/containers"
+      runroot = "/run/containers/storage"
+  - path: /etc/containers/containers.conf.d/cci.conf
+    content: |
+      [containers]
+      log_driver = "none"
+      [engine]
+      events_logger = "none"
+  - path: /etc/systemd/journald.conf.d/cci.conf
+    content: |
+      [Journal]
+      SystemMaxUse=200M
+runcmd:
+  - "grep -q ^containers: /etc/subuid || echo containers:2147483648:1073741824 >> /etc/subuid"
+  - "grep -q ^containers: /etc/subgid || echo containers:2147483648:1073741824 >> /etc/subgid"
+  - "install -d -o cci -g cci /srv/jobs /srv/cache"
+  - "systemctl restart systemd-journald"
+  - "touch /srv/ready"

@@ -14,10 +14,12 @@ git change -> files and numbered hunks -> context within a token budget -> model
 | `review.py` | Prompt, schema, validation, second look, fingerprints |
 | `github.py` | Fetches a pull request, builds the review payload |
 | `store.py` | State, disk budget, garbage collection, jobs |
+| `ci.py` | CI queue, scheduler, workers, logs, artifacts, caches |
+| `app.py` | GitHub App tokens, polling, check runs, fetching commits |
 
 ## Decisions
 
-**Python, standard library only.** Training has to be Python. The CLI spends its time waiting for git and the model, and nothing runs permanently, so Rust or Go would add a second language for no measured gain. Revisit if a long-running webhook service appears.
+**Python, standard library only.** Training has to be Python. The CLI and the CI controller spend their time waiting for git, ssh and the model, so Rust or Go would add a second language for no measured gain.
 
 **git instead of Tree-sitter.** `git diff -W` gives the enclosing function and `git grep` finds definitions and callers. On the benchmark that takes bugs that need another file from 4/20 to 20/20. It matches names as text, so it misses indirect calls: one real false positive came from a helper that was two calls away. That is the case to use when judging Tree-sitter or an LSP.
 
@@ -45,6 +47,32 @@ git change -> files and numbered hunks -> context within a token budget -> model
 
 One base plus two adapters is a few hundred MB on top of the base, and llama.cpp and vLLM can both pick an adapter per request. Adapter switching has not been tested here.
 
-A small student is worth training because of the measured gap: the 4B model scores F1 0.61 where Qwen4 scores 0.92 on the same cases without the second look. Qwen4 as `reviewer-general` would leave little to gain and needs a GPU all the time.
+A small student is worth training because of the measured gap: the 4B model scores F1 0.61 where Qwen4 scores 0.92 on the same planted bugs without the second look. On real pull requests both are far weaker, about 0 and 7% recall, so the first goal is a better teacher signal and not a smaller model. Qwen4 as `reviewer-general` would leave little to gain and needs a GPU all the time.
 
-CI builds and tests are not part of this package. When they come, they belong in a disposable VM with no access to the GPU host.
+## CI
+
+```
+GitHub <- poll, fetch, check runs -> controller (credentials, SQLite queue, logs, artifacts)
+                                         | ssh, one direction
+                                     worker VM (no credentials) -> one throwaway container per job
+```
+
+**The controller has the secrets, the worker has the risk.** The controller fetches a commit with a token limited to one repository, packs it as a shallow git repository and sends it over ssh. The worker never sees a GitHub token. It returns a log and an artifact tar, which the controller stores without opening.
+
+**A VM, then a container.** Jobs run other people's code: dependencies, build scripts, test fixtures. A container on the shared GPU host would put a kernel bug between that code and everyone's research data, so the containers live in a VM. Inside it each job has its own container, network and user namespace, and CPU, memory, disk, process and time limits. The network filter sits on the host side of the virtual network card, where root in the VM cannot reach it.
+
+**Polling, not webhooks.** A webhook needs a public endpoint. Polling costs up to a minute of delay, and unchanged answers do not count against GitHub's rate limit.
+
+**Check runs from a GitHub App.** They show up on commits and pull requests like Actions results do and need no workflow to start. Only an App may create them.
+
+**Own job file, not workflow YAML.** `act` runs workflow files but does not support `services`, `concurrency`, Windows or macOS, so results would differ from GitHub without saying so. Most of the Linux jobs surveyed are a setup action or two and a few shell lines. `.cci/ci.toml` holds those lines.
+
+**Forks do not run by themselves.** The controller watches branches, so pull requests from the same repository are covered by their branch. That tests the branch head, not the merge with the base. A fork's commit runs only when someone starts it by hand.
+
+**Only the default branch writes the build cache.** Otherwise a branch could plant something that the default branch later builds with.
+
+**One controller, many workers.** The queue is a table. A job starts on the first worker with enough free CPU and memory for its profile, and smaller jobs may pass a large one for up to ten minutes. A second worker is another `[worker.NAME]` table. If the controller dies, its running jobs are queued again once.
+
+**The fallback.** Self-hosted Actions runners did start in a private repository while hosted jobs there were refused for billing. An ephemeral runner in this VM would therefore also work, at the price of depending on Actions. The earlier one for a research repository was a container on the GPU host itself, limited to 2 CPUs and 4 GB, which was reasonable for one trusted script and is not for general CI.
+
+Woodpecker was the closest existing tool. It needs a public webhook endpoint, a server and agents, and isolates jobs with containers, so the VM, network filter and job files would still have been ours. Buildbot was not examined in detail.

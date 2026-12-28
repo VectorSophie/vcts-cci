@@ -1,0 +1,16 @@
+# systemd user unit for the controller. See docs/operations.md.
+[Unit]
+Description=vcts-cci CI controller
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/share/vcts-cci/cci ci serve
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=60
+Nice=5
+MemoryMax=2G
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

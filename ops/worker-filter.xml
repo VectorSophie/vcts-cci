@@ -1,0 +1,23 @@
+<!-- Enforced by the host on the worker's network card, so root inside the VM cannot lift it.
+     The worker may reach the internet. It may not open a connection to the host, the LAN, the VPN or other VMs. -->
+<filter name='cci-worker' chain='root'>
+  <filterref filter='no-mac-spoofing'/>
+  <filterref filter='no-arp-mac-spoofing'/>
+  <rule action='accept' direction='inout' priority='100'><mac protocolid='arp'/></rule>
+  <rule action='accept' direction='out' priority='200'><udp srcportstart='68' dstportstart='67'/></rule>
+  <rule action='accept' direction='in' priority='200'><udp srcportstart='67' dstportstart='68'/></rule>
+  <!-- the controller on the host opens ssh; replies to it are the only traffic allowed back -->
+  <rule action='accept' direction='in' priority='300'><tcp srcipaddr='192.168.122.1' dstportstart='22' state='NEW,ESTABLISHED'/></rule>
+  <rule action='accept' direction='out' priority='300'><tcp dstipaddr='192.168.122.1' srcportstart='22' state='ESTABLISHED'/></rule>
+  <rule action='drop' direction='out' priority='400'><all dstipaddr='0.0.0.0' dstipmask='8'/></rule>
+  <rule action='drop' direction='out' priority='400'><all dstipaddr='10.0.0.0' dstipmask='8'/></rule>
+  <rule action='drop' direction='out' priority='400'><all dstipaddr='100.64.0.0' dstipmask='10'/></rule>
+  <rule action='drop' direction='out' priority='400'><all dstipaddr='169.254.0.0' dstipmask='16'/></rule>
+  <rule action='drop' direction='out' priority='400'><all dstipaddr='172.16.0.0' dstipmask='12'/></rule>
+  <rule action='drop' direction='out' priority='400'><all dstipaddr='192.168.0.0' dstipmask='16'/></rule>
+  <rule action='drop' direction='out' priority='400'><all dstipaddr='224.0.0.0' dstipmask='3'/></rule>
+  <rule action='accept' direction='out' priority='500'><all state='NEW,ESTABLISHED,RELATED'/></rule>
+  <rule action='accept' direction='in' priority='500'><all state='ESTABLISHED,RELATED'/></rule>
+  <rule action='drop' direction='inout' priority='1000'><all/></rule>
+  <rule action='drop' direction='inout' priority='1000'><all-ipv6/></rule>
+</filter>

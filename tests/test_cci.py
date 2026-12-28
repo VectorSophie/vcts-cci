@@ -227,6 +227,13 @@ class Disk(Base):
         self.assertEqual(s.db.execute("SELECT outcome FROM job").fetchone()[0], "interrupted")
 
 
+def running(pid):
+    try:
+        return ") Z" not in Path(f"/proc/{pid}/stat").read_text()
+    except OSError:  # it can go away between open and read
+        return False
+
+
 class EndToEnd(Base):
     """The real CLI against a scripted model server."""
 
@@ -307,7 +314,7 @@ class EndToEnd(Base):
         p.wait()
         p.stdout.close()
         end = time.time() + 5
-        while time.time() < end and Path(f"/proc/{pid}").exists() and ") Z" not in Path(f"/proc/{pid}/stat").read_text():
+        while time.time() < end and running(pid):
             time.sleep(0.05)
         self.assertLess(time.time(), end, "child outlived its parent")
 

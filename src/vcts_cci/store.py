@@ -68,7 +68,7 @@ class Store:
     def __init__(self, cfg):
         self.cfg, self.root, self.lim = cfg, cfg["root"], cfg["limits"]
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.db = sqlite3.connect(self.root / "state.sqlite", timeout=20, autocommit=True)
+        self.db = sqlite3.connect(self.root / "state.sqlite", timeout=20, autocommit=True, check_same_thread=False)  # the CI controller serialises its own threads
         self.db.row_factory = sqlite3.Row
         self.db.executescript("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;" + SCHEMA)
 
