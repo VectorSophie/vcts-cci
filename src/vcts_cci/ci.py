@@ -44,7 +44,10 @@ git fetch -q --update-shallow /in/repo.git "$CCI_SHA" && git checkout -q "$CCI_S
 git remote add origin "https://github.com/$CCI_REPO.git"
 mkdir -p "$RUNNER_TEMP"
 as=""
-if id runner >/dev/null 2>&1; then chown -R runner /work "$RUNNER_TEMP"; as="setpriv --reuid=runner --regid=runner --init-groups env HOME=/home/runner"; fi
+if id runner >/dev/null 2>&1; then chown -R runner /work "$RUNNER_TEMP"
+# the cache was unpacked as root, which made missing parents (~/.cargo for ~/.cargo/registry) root's: give them back
+for p in $CCI_CACHE; do d=${p%/*}; while [ "${d#/home/runner/}" != "$d" ]; do [ ! -d "$d" ] || chown runner: "$d"; d=${d%/*}; done; done
+as="setpriv --reuid=runner --regid=runner --init-groups env HOME=/home/runner"; fi
 rc=0; $as bash -eo pipefail /in/job.sh </dev/null || rc=$?
 cd /work; shopt -s nullglob globstar dotglob
 IFS=$'\n'
