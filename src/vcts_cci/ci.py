@@ -4,6 +4,8 @@ The controller holds the credentials and fetches the source. A worker holds noth
 in a container that is deleted afterwards, and hands back a log and an optional tar. Everything a worker returns is bytes
 to store, never something to unpack or execute here.
 """
+import base64
+import fnmatch
 import gzip
 import hashlib
 import json
@@ -55,6 +57,23 @@ set -- $CCI_ARTIFACTS; [ $# -eq 0 ] || tar cf /artifacts.tar -- "$@" || echo "cc
 set -- $CCI_CACHE; [ $rc -ne 0 ] || [ $# -eq 0 ] || tar cPf /cache.tar --transform 's,^/,,' -- "$@" || rm -f /cache.tar
 exit $rc
 """
+# The same on a Windows worker, in Git Bash as the worker's account. No container: the job directory is the isolation,
+# and it is removed afterwards. The checkout's parent holds repo.git, job.sh and, at the end, artifacts.tar.
+WIN_ENTRY = r"""set -eu
+d=$PWD
+export CI=true CCI=true GITHUB_WORKSPACE="$d/work" RUNNER_TEMP="$d/tmp"
+export GITHUB_SHA="$CCI_SHA" GITHUB_REF="$CCI_REF" GITHUB_REPOSITORY="$CCI_REPO"
+git init -q work && cd work
+git fetch -q --update-shallow ../repo.git "$CCI_SHA" && git checkout -q "$CCI_SHA"
+git remote add origin "https://github.com/$CCI_REPO.git"
+mkdir -p "$RUNNER_TEMP"
+rc=0; bash -eo pipefail ../job.sh </dev/null || rc=$?
+shopt -s nullglob globstar dotglob
+IFS=$'\n'
+set -- $CCI_ARTIFACTS; [ $# -eq 0 ] || tar cf "$d/artifacts.tar" -- "$@" || echo "cci: some artifacts were not found"
+exit $rc
+"""
+OSES = ("linux", "windows")
 
 
 class SpecError(ValueError):
@@ -71,14 +90,18 @@ def parse_spec(text):
     if not isinstance(jobs, dict) or not 1 <= len(jobs) <= 20:
         raise SpecError("needs between 1 and 20 [job.NAME] tables")
     out = {}
-    known = {"run", "image", "profile", "timeout", "env", "artifacts", "cache", "branches"}
+    known = {"run", "image", "profile", "timeout", "env", "artifacts", "cache", "branches", "tags", "os"}
     for name, j in jobs.items():
         bad = lambda why: SpecError(f"job {name!r}: {why}")
         if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,40}", name) or not isinstance(j, dict):
             raise SpecError(f"bad job name {name!r}")
         if set(j) - known:
             raise bad(f"unknown key {sorted(set(j) - known)[0]!r}")
-        j = {"image": "localhost/cci-base", "profile": "medium", "timeout": 30, "env": {}, "artifacts": [], "cache": [], "branches": []} | j
+        if j.get("os", "linux") not in OSES:
+            raise bad(f"os must be one of {', '.join(OSES)}")
+        if j.get("os") == "windows" and {"image", "cache"} & set(j):
+            raise bad("a windows job runs without a container: no image, and no cache (the worker's account keeps its own)")
+        j = {"image": "localhost/cci-base", "profile": "medium", "timeout": 30, "env": {}, "artifacts": [], "cache": [], "branches": [], "tags": [], "os": "linux"} | j
         if not isinstance(j.get("run"), str) or not j["run"].strip():
             raise bad("needs a run script")
         if not isinstance(j["image"], str) or not re.fullmatch(r"[a-z0-9][\w./:@-]{0,200}", j["image"]):
@@ -89,7 +112,7 @@ def parse_spec(text):
             raise bad(f"timeout must be 1 to {LIMITS['max_timeout']} minutes")
         if not isinstance(j["env"], dict) or not all(re.fullmatch(r"[A-Za-z_]\w*", k) and not k.startswith("CCI") and isinstance(v, str) and "\0" not in v for k, v in j["env"].items()):
             raise bad("env must map names to strings")
-        for key in ("artifacts", "cache", "branches"):
+        for key in ("artifacts", "cache", "branches", "tags"):
             if not isinstance(j[key], list) or not all(isinstance(x, str) and x and "\n" not in x and not x.startswith("-") for x in j[key]):
                 raise bad(f"{key} must be a list of strings")
         if not all(x.startswith("/") and ".." not in x for x in j["cache"]):
@@ -98,8 +121,19 @@ def parse_spec(text):
     return out
 
 
-def fits(profile, worker, running):
-    """Whether a worker has room, given the profiles already running on it."""
+def wanted(spec, ref):
+    """Whether a pushed ref runs this job: a tag only runs jobs whose `tags` match it, a branch those it is not filtered from."""
+    if ref.startswith("refs/tags/"):
+        return any(fnmatch.fnmatchcase(ref.removeprefix("refs/tags/"), t) for t in spec.get("tags", []))
+    if spec.get("tags") and not spec["branches"]:
+        return False
+    return not spec["branches"] or ref.removeprefix("refs/heads/") in spec["branches"]
+
+
+def fits(profile, worker, running, os_="linux"):
+    """Whether a worker runs this system and has room, given the profiles already running on it."""
+    if worker.get("os", "linux") != os_:
+        return False
     want, used = PROFILES[profile], [PROFILES[p] for p in running]
     return (sum(p[0] for p in used) + want[0] <= worker["cpus"] and sum(p[1] for p in used) + want[1] <= worker["memory_gb"])
 
@@ -107,6 +141,9 @@ def fits(profile, worker, running):
 class Worker:
     def __init__(self, name, cfg):
         self.name, self.cfg = name, cfg
+        self.windows = cfg.get("os", "linux") == "windows"
+        # Git Bash paths: GNU tar reads C:/x as host C, path x
+        self.root, self.bash = cfg.get("root", "/c/cci"), cfg.get("bash", r"C:\Program Files\Git\bin\bash.exe")
         self.ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
                     "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes"]
         if cfg.get("key"):
@@ -114,26 +151,40 @@ class Worker:
             self.ssh += ["-i", key, "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={Path(key).with_name('known_hosts')}"]
         self.ssh += [cfg["host"], "--"]
 
+    def command(self, script):
+        if not self.windows:
+            return "bash -c " + shlex.quote(script)
+        # Windows OpenSSH hands the command to PowerShell, whose quoting is not bash's and which drops double quotes on the way to a
+        # program. Base64 needs no quoting; IFS and noglob keep the decoded script one word. stdin and stdout pass as bytes, and
+        # PowerShell reports any failure as 1 unless told to pass the code on.
+        b64 = base64.b64encode(("unset IFS; set +f\n" + script).encode()).decode()
+        return f"& '{self.bash}' -c 'set -f;IFS=;eval $(echo {b64}|base64 -d)'; exit $LASTEXITCODE"
+
     def popen(self, script, **kw):
-        return subprocess.Popen([*self.ssh, "bash -c " + shlex.quote(script)], **kw)
+        return subprocess.Popen([*self.ssh, self.command(script)], **kw)
 
     def run(self, script, timeout=60, **kw):
-        return subprocess.run([*self.ssh, "bash -c " + shlex.quote(script)], timeout=timeout, capture_output=True, **kw)
+        return subprocess.run([*self.ssh, self.command(script)], timeout=timeout, capture_output=True, **kw)
 
     def health(self):
         """None when the worker can take jobs, otherwise the reason."""
+        disk = f"mkdir -p {self.root}/jobs && df -BG --output=avail {self.root}" if self.windows else "df -BG --output=avail /srv"
         try:
-            r = self.run("df -BG --output=avail /srv | tail -1", 20)
+            r = self.run(f"{disk} | tail -1", 20)
         except subprocess.TimeoutExpired:
             return "ssh timed out"
         if r.returncode:
             return r.stderr.decode(errors="replace").strip()[-200:] or "ssh failed"
         free = int(re.sub(rb"\D", b"", r.stdout) or 0)
-        return None if free >= LIMITS["worker_free_gb"] else f"only {free} GB free on /srv"
+        return None if free >= LIMITS["worker_free_gb"] else f"only {free} GB free on {self.root if self.windows else '/srv'}"
 
     def sweep(self, keep):
         """Remove what a crashed controller left behind and hold the caches under their limit. `keep` lists live job ids."""
         ids = " ".join(f"cci-{i}" for i in keep)
+        if self.windows:
+            self.run(f"""keep=" {ids} "
+for d in {self.root}/jobs/cci-*; do [ -d "$d" ] || continue; case "$keep" in *" ${{d##*/}} "*) ;; *) rm -rf -- "$d";; esac; done""", 300)
+            return
         self.run(f"""keep=" {ids} "
 for c in $(sudo podman ps -a --format '{{{{.Names}}}}' | grep '^cci-'); do case "$keep" in *" $c "*) ;; *) sudo podman rm -f -t 0 -v $c >/dev/null;; esac; done
 for n in $(sudo podman network ls --format '{{{{.Name}}}}' | grep '^cci-'); do case "$keep" in *" $n "*) ;; *) sudo podman network rm -f $n >/dev/null;; esac; done
@@ -148,10 +199,19 @@ def cache_key(repo, name, image, paths):
     return hashlib.sha256("\0".join([repo, name, image, *paths]).encode()).hexdigest()[:24]
 
 
-def start_script(jid, spec, repo, sha, ref):
+def start_script(jid, spec, repo, sha, ref, w=None):
     cpus, mem, disk, pids = PROFILES[spec["profile"]]
     c, d = f"cci-{jid}", f"/srv/jobs/cci-{jid}"
     env = spec["env"] | {"CCI_REPO": repo, "CCI_SHA": sha, "CCI_REF": ref, "CCI_ARTIFACTS": "\n".join(spec["artifacts"]), "CCI_CACHE": "\n".join(spec["cache"])}
+    if w and w.windows:
+        # ponytail: no cgroups on Windows; the profile only decides how many jobs share the machine. timeout stops bash, and
+        # OpenSSH ends the session's job object when the channel closes, which takes the programs the job started with it.
+        d = f"{w.root}/jobs/{c}"
+        exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env.items())
+        return f"""set -e
+rm -rf {d}; mkdir -p {d}; tar x -C {d}; cd {d}
+{exports}
+exec timeout -k 30 {spec['timeout'] * 60} bash entry.sh 2>&1"""
     args = ["sudo", "podman", "run", "--name", c, "--network", c, "--dns", "1.1.1.1", "--dns", "8.8.8.8", "--userns=auto:size=65536",
             f"--cpus={cpus}", f"--memory={mem}g", f"--memory-swap={mem}g", f"--pids-limit={pids}", f"--storage-opt=size={disk}G",
             f"--shm-size={min(mem, 2)}g", f"--timeout={spec['timeout'] * 60}", "--init", "--pull=missing", "--volume", f"{d}:/in:ro",
@@ -165,14 +225,14 @@ sudo podman network create --disable-dns -o isolate=true {c} >/dev/null
 exec {shlex.join(args)} 2>&1"""
 
 
-def pack(repo_dir, sha, spec, out):
+def pack(repo_dir, sha, spec, out, entry=ENTRY):
     """A tar with a shallow bare repository holding one commit, the job script and the entry script."""
     with tempfile.TemporaryDirectory() as t:
         t = Path(t)
         subprocess.run(["git", "init", "-q", "--bare", str(t / "repo.git")], check=True)
         subprocess.run(["git", "-C", str(t / "repo.git"), "fetch", "-q", "--depth=1", f"file://{repo_dir}", f"{sha}:refs/heads/cci"], check=True)
         (t / "job.sh").write_text(spec["run"])
-        (t / "entry.sh").write_text(ENTRY)
+        (t / "entry.sh").write_text(entry)
         subprocess.run(["tar", "cf", str(out), "-C", str(t), "--owner=0", "--group=0", "--mode=a+rX", "repo.git", "job.sh", "entry.sh"], check=True)
 
 
@@ -201,7 +261,7 @@ class Controller:
         ids, now = [], time.time()
         with self.dblock:
             for name, spec in jobs.items():
-                if only and name != only or (event == "push" and spec["branches"] and ref.removeprefix("refs/heads/") not in spec["branches"]):
+                if only and name != only or (event == "push" and not wanted(spec, ref)):
                     continue
                 self.q("INSERT INTO ci(repo,sha,ref,event,name,spec,trusted,state,queued) VALUES(?,?,?,?,?,?,?,'queued',?)",
                        repo, sha, ref, event, name, json.dumps(spec | {"name": name}), int(trusted), now)
@@ -230,15 +290,16 @@ class Controller:
             for w in self.workers.values():
                 with self.lock:
                     running = [p for wn, p in self.live.values() if wn == w.name]
-                    if w.name in self.down or not fits(spec["profile"], w.cfg, running):
+                    if w.name in self.down or not fits(spec["profile"], w.cfg, running, spec.get("os", "linux")):
                         continue
                     self.live[r["id"]] = (w.name, spec["profile"])
                 self.set(r["id"], state="running", worker=w.name, attempt=r["attempt"] + 1, started=time.time(), conclusion=None, note=None)
                 threading.Thread(target=self.execute, args=(r["id"], w), daemon=True).start()
                 break
             else:
-                if self.workers and not any(fits(spec["profile"], w.cfg, []) for w in self.workers.values()):
-                    self.set(r["id"], state="done", conclusion="failure", note=f"no worker is big enough for profile {spec['profile']}", ended=time.time())
+                os_ = spec.get("os", "linux")
+                if self.workers and not any(fits(spec["profile"], w.cfg, [], os_) for w in self.workers.values()):
+                    self.set(r["id"], state="done", conclusion="failure", note=f"no {os_} worker is big enough for profile {spec['profile']}", ended=time.time())
                 elif time.time() - r["queued"] > 600:
                     break
 
@@ -252,7 +313,8 @@ class Controller:
             conclusion, note = "failure", f"cci: {type(e).__name__}: {what}"
         finally:
             try:
-                w.run(f"sudo podman rm -f -t 0 -v cci-{jid}; sudo podman network rm -f cci-{jid}; rm -rf /srv/jobs/cci-{jid}", 90)
+                w.run(f"rm -rf {w.root}/jobs/cci-{jid}" if w.windows else
+                      f"sudo podman rm -f -t 0 -v cci-{jid}; sudo podman network rm -f cci-{jid}; rm -rf /srv/jobs/cci-{jid}", 90)
             except (subprocess.SubprocessError, OSError):
                 pass  # sweep() removes it later
             row = self.q("SELECT conclusion, note FROM ci WHERE id=?", jid)[0]
@@ -268,15 +330,20 @@ class Controller:
         spec = json.loads(r["spec"])
         bundle, log = self.root / "tmp" / f"{jid}.tar", self.root / "logs" / f"{jid}.log"
         try:
-            pack(self.source(r["repo"], r["sha"]), r["sha"], spec, bundle)
+            pack(self.source(r["repo"], r["sha"]), r["sha"], spec, bundle, WIN_ENTRY if w.windows else ENTRY)
             with open(bundle, "rb") as src, open(log, "wb") as out:
-                p = w.popen(start_script(jid, spec, r["repo"], r["sha"], r["ref"]), stdin=src, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                p = w.popen(start_script(jid, spec, r["repo"], r["sha"], r["ref"], w), stdin=src, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 # The container also carries its own timeout; this one covers image pulls and a dead worker.
                 why = self.pump(jid, p, out, time.time() + spec["timeout"] * 60 + 600)
         finally:
             bundle.unlink(missing_ok=True)
         if why:
             return "failure", why, None
+        if w.windows:
+            art = self.collect(jid, w) if spec["artifacts"] else None
+            if p.returncode == 124:
+                return "timed_out", f"stopped after {spec['timeout']} minutes", art
+            return ("success", "", art) if p.returncode == 0 else ("failure", f"exit code {p.returncode}", art)
         state = w.run(f"sudo podman inspect cci-{jid} --format '{{{{.State.OOMKilled}}}} {{{{.State.ExitCode}}}}'").stdout.decode().split()
         if len(state) != 2:
             return "failure", "the container did not start, see the log", None
@@ -324,7 +391,8 @@ class Controller:
         """Store the artifact tar as it is. Nothing here opens it: its names and links come from the job."""
         dest, cap = self.root / "artifacts" / f"{jid}.tar.gz", LIMITS["artifact_mb"] * MB
         with open(dest, "wb") as f:
-            p = w.popen(f"sudo podman cp cci-{jid}:/artifacts.tar - 2>/dev/null | tar xO | gzip -1 | head -c {cap + 1}", stdout=f, stderr=subprocess.DEVNULL)
+            src = f"cat {w.root}/jobs/cci-{jid}/artifacts.tar 2>/dev/null" if w.windows else f"sudo podman cp cci-{jid}:/artifacts.tar - 2>/dev/null | tar xO"
+            p = w.popen(f"{src} | gzip -1 | head -c {cap + 1}", stdout=f, stderr=subprocess.DEVNULL)
             p.wait(600)
         size = dest.stat().st_size
         if size <= 64 or size > cap:

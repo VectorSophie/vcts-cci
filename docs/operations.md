@@ -59,7 +59,35 @@ cache = ["/root/.npm"]
 artifacts = ["dist/*.tar.gz"]
 branches = ["main"]                   # default: all
 run = "npm ci && npm test"
+
+[job.release-windows]
+os = "windows"                        # default: linux. Runs on a worker with os = "windows"
+tags = ["v*"]                         # runs for new tags that match, and then only for those
+profile = "large"
+artifacts = ["target/distrib/*"]
+run = "cmd //c build.bat"
 ```
+
+A job with `tags` runs only for a new tag that matches one of them, unless it also lists `branches`. A job without `tags` never runs for a tag. Tags count as trusted, like the default branch: whoever can push one can push that too.
+
+### Windows worker
+
+A Windows worker has no container. Each job unpacks into its own directory under the worker's `root`, runs there in Git Bash as the worker's account, and the directory is removed afterwards. So the account is the boundary: make it a local account with no administrator rights, used for nothing else, and expect what a job leaves in that account's home (a cargo registry, say) to be there for the next job. The profile only decides how many jobs share the machine; nothing caps a job's memory. A timeout stops the job's bash, and OpenSSH ends the session's processes when the connection closes.
+
+It needs OpenSSH Server, Git for Windows, and whatever the jobs build with. Windows OpenSSH hands commands to PowerShell, so the controller sends the script base64-encoded to Git Bash. Nothing on the worker needs changing for that.
+
+```toml
+[worker.pc]
+host = "cci@<windows-address>"
+key = "~/.local/share/vcts-cci/worker/id_ed25519"
+os = "windows"
+root = "/c/cci"                                  # default; Git Bash path. Needs 30 GB free
+bash = 'C:\Program Files\Git\bin\bash.exe'   # default
+cpus = 8
+memory_gb = 16
+```
+
+For an administrator account, OpenSSH reads `C:\ProgramData\ssh\administrators_authorized_keys` instead of the account's own `authorized_keys`, which is one more reason to use an account without those rights.
 
 `cci ci run owner/name [REF]` queues by hand and `cci ci work` runs the queue without telling GitHub. `status`, `logs ID` and `cancel ID` do what they say. `cci ci serve` polls and publishes.
 
@@ -103,6 +131,6 @@ What stays on GitHub: Windows and macOS builds, ARM, anything with signing or pu
 
 ## Not built
 
-CI has no services beside a job, no Docker inside a job, no matrix and no dependencies between jobs. The reviewer does not run as a check yet and does not post to GitHub.
+CI has no services beside a job, no Docker inside a job, no matrix and no dependencies between jobs. There is no macOS worker, and jobs get no secrets: publishing a release is left to a person, or to a script run outside CI with the artifacts. The reviewer does not run as a check yet and does not post to GitHub.
 
 There is no timer and no training job. Before nightly training is switched on it needs, at least: a lock and job record as `Store.job` has now, a stop time inside the 00:00 to 06:00 KST window, a GPU reservation through the host's existing queue, a promotion gate on held-out cases, and a rollback that has been exercised.

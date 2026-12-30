@@ -30,6 +30,17 @@ class Spec(unittest.TestCase):
             with self.assertRaises(ci.SpecError, msg=text):
                 ci.parse_spec(text)
 
+    def test_os_and_tags(self):
+        for body in ('run="x"\nos="macos"', 'run="x"\nos="windows"\nimage="x"', 'run="x"\nos="windows"\ncache=["/c"]', 'run="x"\ntags=["-x"]'):
+            with self.assertRaises(ci.SpecError, msg=body):
+                ci.parse_spec("[job.t]\n" + body)
+        tagged = ci.parse_spec('[job.t]\nrun="x"\ntags=["v*"]')["t"]
+        both = ci.parse_spec('[job.t]\nrun="x"\ntags=["v*"]\nbranches=["main"]')["t"]
+        plain = ci.parse_spec(JOB)["t"]
+        self.assertEqual([ci.wanted(tagged, r) for r in ("refs/tags/v2.5.0", "refs/tags/laya-1", "refs/heads/main")], [True, False, False])
+        self.assertEqual([ci.wanted(both, r) for r in ("refs/tags/v1", "refs/heads/main", "refs/heads/f")], [True, True, False])
+        self.assertEqual([ci.wanted(plain, r) for r in ("refs/tags/v1", "refs/heads/f")], [False, True])
+
     def test_shell_metacharacters_stay_data(self):
         spec = ci.parse_spec("[job.t]\nrun='x'\nenv={A=\"$(touch /tmp/pwn)' ; id\"}\nartifacts=['$(id)']")["t"] | {"name": "t"}
         script = ci.start_script(7, spec, "o/r", "a" * 40, "refs/heads/x;id")
@@ -86,6 +97,23 @@ class Queue(unittest.TestCase):
         again.recover()
         self.assertEqual(self.state(a), ("done", "failure"))
 
+    def test_jobs_go_to_a_worker_of_their_system(self):
+        win = self.c.submit("o/r", "a" * 40, "refs/heads/w", "push", ci.parse_spec(JOB + 'os="windows"'), False)[0]
+        self.c.dispatch()
+        self.assertEqual(self.state(win), ("done", "failure"))
+        self.assertIn("no windows worker", self.c.q("SELECT note FROM ci WHERE id=?", win)[0]["note"])
+        self.c.workers["pc"] = ci.Worker("pc", {"host": "nobody@invalid", "cpus": 8, "memory_gb": 16, "os": "windows"})
+        win, lin = (self.c.submit("o/r", "b" * 40, f"refs/heads/{o}", "push", ci.parse_spec(JOB + f'os="{o}"'), False)[0] for o in ("windows", "linux"))
+        self.c.dispatch()
+        self.assertEqual([tuple(r) for r in self.c.q("SELECT id, worker FROM ci WHERE id IN (?, ?) ORDER BY id", win, lin)], [(win, "pc"), (lin, "w")])
+
+    def test_tags_are_trusted_and_run_tag_jobs_only(self):
+        class Src:
+            spec = staticmethod(lambda repo, sha: ci.parse_spec(JOB + '[job.rel]\nrun="x"\ntags=["v*"]\n'))
+        app.queue(self.c, Src, "o/r", {"refs/heads/main": "a" * 40, "refs/tags/v1": "a" * 40}, "main")
+        app.queue(self.c, Src, "o/r", {"refs/heads/main": "a" * 40, "refs/tags/v1": "a" * 40, "refs/tags/v2": "b" * 40}, "main")
+        self.assertEqual([tuple(r) for r in self.c.q("SELECT ref, name, trusted FROM ci")], [("refs/tags/v2", "rel", 1)])
+
     def test_down_worker_gets_nothing(self):
         a = self.submit()
         self.c.down = {"w": "gone"}
@@ -139,6 +167,31 @@ class Bundle(unittest.TestCase):
             out = subprocess.run(["git", "clone", "-q", f"{t}/in/repo.git", "-b", "cci", f"{t}/w"], capture_output=True, text=True)
             self.assertEqual((out.returncode, Path(t, "w/f").read_text()), (0, "one"), out.stderr)
             subprocess.run(["bash", "-n", f"{t}/in/entry.sh"], check=True)
+
+    def test_windows_job_runs_in_its_directory_and_returns_artifacts(self):
+        # The worker side of a Windows job, run with this machine's bash in place of Git Bash behind ssh.
+        with tempfile.TemporaryDirectory() as t:
+            r = Path(t, "r")
+            g = lambda *a: subprocess.run(["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True, text=True).stdout.strip()
+            subprocess.run(["git", "init", "-q", str(r)], check=True)
+            (r / "f").write_text("one")
+            g("add", "."), g("commit", "-qm", "1")
+            sha = g("rev-parse", "HEAD")
+            spec = ci.parse_spec('[job.t]\nos="windows"\ntimeout=1\nartifacts=["out/*"]\nenv={A="x y $(id)"}\n'
+                                 'run="mkdir out; cat f > out/got; echo \\"$A\\" >> out/got; echo \\"$GITHUB_REF\\""')["t"] | {"name": "t"}
+            ci.pack(r, sha, spec, Path(t, "b.tar"), ci.WIN_ENTRY)
+            w = ci.Worker("pc", {"host": "x", "os": "windows", "root": f"{t}/root"})
+            with open(Path(t, "b.tar"), "rb") as b:
+                p = subprocess.run(["bash", "-c", ci.start_script(9, spec, "o/r", sha, "refs/tags/v1", w)], stdin=b, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("refs/tags/v1", p.stdout)
+            art = subprocess.run(["tar", "xOf", f"{t}/root/jobs/cci-9/artifacts.tar", "out/got"], capture_output=True, text=True)
+            self.assertEqual(art.stdout, "onex y $(id)\n")
+            # what PowerShell hands to Git Bash: the decoded script must reach bash whole, globs and newlines included
+            cmd = w.command("printf '%s\\n' '*' \"$HOME\" | wc -l\nexit 3")
+            inner = cmd.split(" -c '", 1)[1].split("'; exit $LASTEXITCODE")[0]
+            q = subprocess.run(["bash", "-c", inner], capture_output=True, text=True)
+            self.assertEqual((q.returncode, q.stdout.strip()), (3, "2"))
 
 
 class GitHub(unittest.TestCase):

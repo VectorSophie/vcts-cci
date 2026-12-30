@@ -127,7 +127,7 @@ class Source:
 
 
 def poller(app, source, repos):
-    """Queue jobs for branch heads that moved. A repository's first poll only records where its branches are.
+    """Queue jobs for branch heads that moved and for new tags. A repository's first poll only records where its refs are.
 
     Pull requests from the same repository are covered by the push of their branch. Forks are never run automatically:
     their code is a stranger's, and `cci ci run` can start one by hand after a look at it.
@@ -141,13 +141,20 @@ def poller(app, source, repos):
             if info:
                 default[repo] = info["default_branch"]
             path = f"/repos/{repo}/branches?per_page=100"
-            heads = app.call("GET", path, token=tok, etag=True)  # ponytail: first 100 branches; paginate when a repo has more
-            if heads is None:
+            heads = app.call("GET", path, token=tok, etag=True)  # ponytail: first 100 branches and tags; paginate when a repo has more
+            tpath = f"/repos/{repo}/tags?per_page=100"
+            tags = app.call("GET", tpath, token=tok, etag=True)
+            if heads is None and tags is None:
                 continue
+            # an unchanged list (304) comes back as None: ask again without the etag, so the other list's refs stay known
+            heads = heads if heads is not None else app.call("GET", path, token=tok)
+            tags = tags if tags is not None else app.call("GET", tpath, token=tok)
+            refs = {f"refs/heads/{b['name']}": b["commit"]["sha"] for b in heads or []} | {f"refs/tags/{t['name']}": t["commit"]["sha"] for t in tags or []}
             try:
-                queue(c, source, repo, {f"refs/heads/{b['name']}": b["commit"]["sha"] for b in heads}, default.get(repo))
+                queue(c, source, repo, refs, default.get(repo))
             except Exception:
                 app.etags.pop(path, None)  # look again next time instead of losing this push
+                app.etags.pop(tpath, None)
                 raise
     return poll
 
@@ -161,7 +168,8 @@ def queue(c, source, repo, heads, default):
             try:
                 jobs = source.spec(repo, sha)
                 if jobs:
-                    c.submit(repo, sha, ref, "push", jobs, trusted=ref == f"refs/heads/{default}")
+                    # a tag can only be pushed by someone who could push the default branch too
+                    c.submit(repo, sha, ref, "push", jobs, trusted=ref == f"refs/heads/{default}" or ref.startswith("refs/tags/"))
             except SpecError as e:
                 c.q("INSERT INTO ci(repo,sha,ref,event,name,spec,trusted,state,conclusion,note,queued,ended) VALUES(?,?,?,'push','config','{}',0,'done','failure',?,?,?)",
                     repo, sha, ref, f".cci/ci.toml: {e}", time.time(), time.time())

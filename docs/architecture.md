@@ -67,7 +67,9 @@ GitHub <- poll, fetch, check runs -> controller (credentials, SQLite queue, logs
 
 **Own job file, not workflow YAML.** `act` runs workflow files but does not support `services`, `concurrency`, Windows or macOS, so results would differ from GitHub without saying so. Most of the Linux jobs surveyed are a setup action or two and a few shell lines. `.cci/ci.toml` holds those lines.
 
-**Forks do not run by themselves.** The controller watches branches, so pull requests from the same repository are covered by their branch. That tests the branch head, not the merge with the base. A fork's commit runs only when someone starts it by hand.
+**Windows workers trade the container for an account.** Windows has no podman with Linux namespaces, and a Windows container for an MSVC toolchain is many gigabytes. A Windows job runs in a fresh directory as a dedicated account without administrator rights, which is weaker than a container: what a job leaves in that account's home outlives it. Only repositories on the controller's list run at all, and forks never run by themselves.
+
+**Forks do not run by themselves.** The controller watches branches and tags, so pull requests from the same repository are covered by their branch. That tests the branch head, not the merge with the base. A fork's commit runs only when someone starts it by hand.
 
 **Only the default branch writes the build cache.** Otherwise a branch could plant something that the default branch later builds with.
 
