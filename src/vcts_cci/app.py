@@ -126,6 +126,9 @@ class Source:
         return parse_spec(p.stdout[:100_000]) if p.returncode == 0 else None
 
 
+TAGS = "refs/tags/"
+
+
 def poller(app, source, repos):
     """Queue jobs for branch heads that moved and for new tags. A repository's first poll only records where its refs are.
 
@@ -161,10 +164,13 @@ def poller(app, source, repos):
 
 def queue(c, source, repo, heads, default):
     seen = {r["ref"]: r["sha"] for r in c.q("SELECT ref, sha FROM ci_seen WHERE repo=?", repo)}
+    # The bare prefix marks that tags were polled before: a controller that only watched branches until now must not take every
+    # old tag for a new one, and a repository's first tag still runs.
+    tags_known = TAGS in seen
     for ref, sha in heads.items():
         if seen.get(ref) == sha:
             continue
-        if seen:
+        if seen and (tags_known or not ref.startswith(TAGS)):
             try:
                 jobs = source.spec(repo, sha)
                 if jobs:
@@ -174,5 +180,6 @@ def queue(c, source, repo, heads, default):
                 c.q("INSERT INTO ci(repo,sha,ref,event,name,spec,trusted,state,conclusion,note,queued,ended) VALUES(?,?,?,'push','config','{}',0,'done','failure',?,?,?)",
                     repo, sha, ref, f".cci/ci.toml: {e}", time.time(), time.time())
         c.q("INSERT INTO ci_seen VALUES(?,?,?) ON CONFLICT(repo,ref) DO UPDATE SET sha=excluded.sha", repo, ref, sha)
-    for ref in seen.keys() - heads.keys():
+    c.q("INSERT OR IGNORE INTO ci_seen VALUES(?,?,'')", repo, TAGS)
+    for ref in seen.keys() - heads.keys() - {TAGS}:
         c.q("DELETE FROM ci_seen WHERE repo=? AND ref=?", repo, ref)

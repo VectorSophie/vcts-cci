@@ -113,6 +113,16 @@ class Queue(unittest.TestCase):
         app.queue(self.c, Src, "o/r", {"refs/heads/main": "a" * 40, "refs/tags/v1": "a" * 40}, "main")
         app.queue(self.c, Src, "o/r", {"refs/heads/main": "a" * 40, "refs/tags/v1": "a" * 40, "refs/tags/v2": "b" * 40}, "main")
         self.assertEqual([tuple(r) for r in self.c.q("SELECT ref, name, trusted FROM ci")], [("refs/tags/v2", "rel", 1)])
+        # a controller that watched branches only: its first look at tags is a baseline, and later tags run
+        self.c.q("DELETE FROM ci"), self.c.q("DELETE FROM ci_seen"), self.c.q("INSERT INTO ci_seen VALUES('o/r','refs/heads/main',?)", "a" * 40)
+        app.queue(self.c, Src, "o/r", {"refs/heads/main": "a" * 40, "refs/tags/v1": "a" * 40}, "main")
+        self.assertEqual(self.c.q("SELECT count(*) n FROM ci")[0]["n"], 0)
+        app.queue(self.c, Src, "o/r", {"refs/heads/main": "a" * 40, "refs/tags/v1": "a" * 40, "refs/tags/v3": "c" * 40}, "main")
+        self.assertEqual([r["ref"] for r in self.c.q("SELECT ref FROM ci")], ["refs/tags/v3"])
+        # a repository with no tags yet: its first tag runs
+        self.c.q("DELETE FROM ci"), app.queue(self.c, Src, "n/r", {"refs/heads/main": "a" * 40}, "main")
+        app.queue(self.c, Src, "n/r", {"refs/heads/main": "a" * 40, "refs/tags/v1": "a" * 40}, "main")
+        self.assertEqual([r["ref"] for r in self.c.q("SELECT ref FROM ci")], ["refs/tags/v1"])
 
     def test_down_worker_gets_nothing(self):
         a = self.submit()
