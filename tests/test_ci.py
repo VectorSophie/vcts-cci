@@ -191,8 +191,10 @@ class Bundle(unittest.TestCase):
                                  'run="mkdir out; cat f > out/got; echo \\"$A\\" >> out/got; echo \\"$GITHUB_REF\\""')["t"] | {"name": "t"}
             ci.pack(r, sha, spec, Path(t, "b.tar"), ci.WIN_ENTRY)
             w = ci.Worker("pc", {"host": "x", "os": "windows", "root": f"{t}/root"})
-            with open(Path(t, "b.tar"), "rb") as b:
-                p = subprocess.run(["bash", "-c", ci.start_script(9, spec, "o/r", sha, "refs/tags/v1", w)], stdin=b, capture_output=True, text=True)
+            Path(t, "root/jobs").mkdir(parents=True)
+            Path(t, "b.tar").rename(Path(t, "root/jobs/cci-9.tar"))  # where Worker.upload puts it
+            p = subprocess.run(["bash", "-c", ci.start_script(9, spec, "o/r", sha, "refs/tags/v1", w)], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            self.assertFalse(Path(t, "root/jobs/cci-9.tar").exists())
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn("refs/tags/v1", p.stdout)
             art = subprocess.run(["tar", "xOf", f"{t}/root/jobs/cci-9/artifacts.tar", "out/got"], capture_output=True, text=True)

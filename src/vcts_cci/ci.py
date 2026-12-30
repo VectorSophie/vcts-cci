@@ -149,14 +149,21 @@ class Worker:
         if cfg.get("key"):
             key = os.path.expanduser(cfg["key"])
             self.ssh += ["-i", key, "-o", "IdentitiesOnly=yes", "-o", f"UserKnownHostsFile={Path(key).with_name('known_hosts')}"]
+        self.opts = self.ssh[1:]
         self.ssh += [cfg["host"], "--"]
+
+    def upload(self, local, remote):
+        """A file to the worker over SFTP. Windows workers get the bundle this way: PowerShell, which Windows OpenSSH runs
+        every command through, reads stdin too, and only part of it reaches bash (70 kB arrived as 34 kB)."""
+        drive = re.sub(r"^/([A-Za-z])/", r"\1:/", remote)
+        subprocess.run(["scp", "-q", *self.opts, str(local), f"{self.cfg['host']}:{drive}"], check=True, timeout=600, capture_output=True)
 
     def command(self, script):
         if not self.windows:
             return "bash -c " + shlex.quote(script)
         # Windows OpenSSH hands the command to PowerShell, whose quoting is not bash's and which drops double quotes on the way to a
-        # program. Base64 needs no quoting; IFS and noglob keep the decoded script one word. stdin and stdout pass as bytes, and
-        # PowerShell reports any failure as 1 unless told to pass the code on.
+        # program. Base64 needs no quoting; IFS and noglob keep the decoded script one word. stdout passes as bytes, stdin does
+        # not (see upload), and PowerShell reports any failure as 1 unless told to pass the code on.
         b64 = base64.b64encode(("unset IFS; set +f\n" + script).encode()).decode()
         return f"& '{self.bash}' -c 'set -f;IFS=;eval $(echo {b64}|base64 -d)'; exit $LASTEXITCODE"
 
@@ -183,7 +190,7 @@ class Worker:
         ids = " ".join(f"cci-{i}" for i in keep)
         if self.windows:
             self.run(f"""keep=" {ids} "
-for d in {self.root}/jobs/cci-*; do [ -d "$d" ] || continue; case "$keep" in *" ${{d##*/}} "*) ;; *) rm -rf -- "$d";; esac; done""", 300)
+for d in {self.root}/jobs/cci-*; do [ -e "$d" ] || continue; n=${{d##*/}}; case "$keep" in *" ${{n%.tar}} "*) ;; *) rm -rf -- "$d";; esac; done""", 300)
             return
         self.run(f"""keep=" {ids} "
 for c in $(sudo podman ps -a --format '{{{{.Names}}}}' | grep '^cci-'); do case "$keep" in *" $c "*) ;; *) sudo podman rm -f -t 0 -v $c >/dev/null;; esac; done
@@ -209,7 +216,7 @@ def start_script(jid, spec, repo, sha, ref, w=None):
         d = f"{w.root}/jobs/{c}"
         exports = "\n".join(f"export {k}={shlex.quote(v)}" for k, v in env.items())
         return f"""set -e
-rm -rf {d}; mkdir -p {d}; tar x -C {d}; cd {d}
+rm -rf {d}; mkdir -p {d}; tar x -C {d} -f {d}.tar; rm -f {d}.tar; cd {d}
 {exports}
 exec timeout -k 30 {spec['timeout'] * 60} bash entry.sh 2>&1"""
     args = ["sudo", "podman", "run", "--name", c, "--network", c, "--dns", "1.1.1.1", "--dns", "8.8.8.8", "--userns=auto:size=65536",
@@ -313,7 +320,7 @@ class Controller:
             conclusion, note = "failure", f"cci: {type(e).__name__}: {what}"
         finally:
             try:
-                w.run(f"rm -rf {w.root}/jobs/cci-{jid}" if w.windows else
+                w.run(f"rm -rf {w.root}/jobs/cci-{jid} {w.root}/jobs/cci-{jid}.tar" if w.windows else
                       f"sudo podman rm -f -t 0 -v cci-{jid}; sudo podman network rm -f cci-{jid}; rm -rf /srv/jobs/cci-{jid}", 90)
             except (subprocess.SubprocessError, OSError):
                 pass  # sweep() removes it later
@@ -331,7 +338,9 @@ class Controller:
         bundle, log = self.root / "tmp" / f"{jid}.tar", self.root / "logs" / f"{jid}.log"
         try:
             pack(self.source(r["repo"], r["sha"]), r["sha"], spec, bundle, WIN_ENTRY if w.windows else ENTRY)
-            with open(bundle, "rb") as src, open(log, "wb") as out:
+            if w.windows:
+                w.upload(bundle, f"{w.root}/jobs/cci-{jid}.tar")
+            with open(os.devnull if w.windows else bundle, "rb") as src, open(log, "wb") as out:
                 p = w.popen(start_script(jid, spec, r["repo"], r["sha"], r["ref"], w), stdin=src, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                 # The container also carries its own timeout; this one covers image pulls and a dead worker.
                 why = self.pump(jid, p, out, time.time() + spec["timeout"] * 60 + 600)
