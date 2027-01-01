@@ -1,14 +1,18 @@
+import argparse
 import base64
+import contextlib
+import io
 import json
 import os
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from vcts_cci import app, ci
+from vcts_cci import app, ci, cli
 from vcts_cci.store import DEFAULTS, Store
 
 JOB = '[job.t]\nrun = "true"\n'
@@ -329,6 +333,35 @@ class Features(unittest.TestCase):
         self.assertEqual([(m, p) for m, p, *_ in calls if m in ("POST", "PATCH")],
                          [("POST", "/repos/o/r/issues/4/comments"), ("PATCH", "/repos/o/r/issues/comments/2")])
         self.assertTrue(comments[0]["body"].endswith("second"))
+
+    def test_a_pull_request_is_reviewed_whole_and_off_makes_reviews_wait(self):
+        os.environ["CCI_CONFIG"] = str(Path(self.tmp.name) / "config.toml")
+        self.addCleanup(os.environ.pop, "CCI_CONFIG")
+        gh, got, seen = app.App.__new__(app.App), [], threading.Event()
+        gh.token = lambda repo, contents="read", pulls=None: "t"
+        gh.call = lambda method, path, body=None, token=None, etag=False: (
+            [{"state": "open", "head": {"sha": "h"}, "base": {"sha": "b"}}] if path.endswith("/pulls") else {"merge_base_commit": {"sha": "fork"}})
+
+        class Nothing:
+            files = []
+
+        def collect(change):
+            got.append(change.base), seen.set()
+            return Nothing
+        old = app.diff.collect
+        app.diff.collect = collect
+        self.addCleanup(setattr, app.diff, "collect", old)
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.cmd_ci(argparse.Namespace(do="review", to="off"), {"models": {}}, None)
+        self.assertTrue(app.OFF().exists())
+        rev = app.reviewer(gh, lambda repo, sha: "d", None, threading.Lock(), {"model": "m"}, "m", True)
+        real, app.time.sleep = time.sleep, lambda s: real(0.05)  # the wait between tries
+        self.addCleanup(setattr, app.time, "sleep", real)
+        rev("o/r", "pushed-from", "h", "refs/heads/x")
+        self.assertFalse(seen.wait(0.3))
+        app.OFF().unlink()
+        self.assertTrue(seen.wait(5))
+        self.assertEqual(got, ["fork"])
 
     def test_limits_come_from_the_config(self):
         old = dict(ci.LIMITS)

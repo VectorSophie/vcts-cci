@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 from . import app, ci, context, diff, github, review
@@ -148,6 +149,17 @@ def cmd_fetch(a, cfg, store):
 
 def cmd_ci(a, cfg, store):
     conf = cfg.get("ci", {})
+    if a.do == "review":
+        # the controller reads the file before each review, so this needs no restart; one in progress finishes
+        app.OFF().touch() if a.to == "off" else app.OFF().unlink(missing_ok=True)
+        unload = cfg["models"].get(conf.get("review_model", "general"), {}).get("unload")
+        if a.to == "off" and unload:  # give the GPU back now instead of when the model's server gets round to it
+            try:
+                urllib.request.urlopen(urllib.request.Request(unload, method="POST"), timeout=60).read()
+                print("model unloaded")
+            except OSError as e:
+                print(f"could not unload the model: {e}")
+        return print(f"reviews are {a.to}")
     gh = app.App(conf["app_id"], conf["app_key"]) if conf.get("app_id") else None
     source = app.Source(store, gh)
     c = ci.Controller(store, source, gh.report if gh else None, gh.release if gh else None)
@@ -224,6 +236,7 @@ def main(argv=None):
     n.add_parser("serve", help="poll GitHub, run jobs, publish check runs")
     n.add_parser("work", help="run what is queued, then exit; publishes nothing")
     n.add_parser("status", help="the last 20 jobs")
+    n.add_parser("review", help="stop or restart the reviewer; off also frees the model's GPU when its profile has `unload`").add_argument("to", choices=["on", "off"])
     x = n.add_parser("run", help="queue jobs for a commit by hand")
     x.add_argument("repo", help="owner/name")
     x.add_argument("ref", nargs="?", default="HEAD")

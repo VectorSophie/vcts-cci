@@ -266,6 +266,11 @@ def queue(c, source, repo, heads, default, compare=None, review=None):
         c.q("DELETE FROM ci_seen WHERE repo=? AND ref=?", repo, ref)
 
 
+def OFF():
+    """While this file exists, reviews wait: `cci ci review off|on`."""
+    return config_path().with_name("review.off")
+
+
 def reviewer(app, source, store, lock, prof, name, repos):
     """`review(repo, base, sha, ref)` for the poller: reviews each push in the background and publishes a neutral check run.
 
@@ -274,14 +279,26 @@ def reviewer(app, source, store, lock, prof, name, repos):
     import queue as _q
     todo = _q.Queue()
 
+    def pr_base(repo, sha):
+        """Where the open pull request headed by `sha` left its target branch, or None when there is no such pull request."""
+        tok = app.token(repo, pulls="write")  # the token the comment uses
+        for pr in app.call("GET", f"/repos/{repo}/commits/{sha}/pulls", token=tok):
+            if pr["state"] == "open" and pr["head"]["sha"] == sha:
+                return app.call("GET", f"/repos/{repo}/compare/{pr['base']['sha']}...{sha}?per_page=1", token=tok)["merge_base_commit"]["sha"]
+
     def one(repo, base, sha, ref):
+        try:  # a pull request is reviewed whole on every push, so its comment always covers all of it
+            whole = pr_base(repo, sha)
+        except Exception as e:
+            whole = print(f"reviewing only the push to {repo}@{sha[:8]}: {type(e).__name__}: {str(e)[:150]}", flush=True)
+        base = whole or base
         d = source(repo, base)
         source(repo, sha)
         change = diff.collect(diff.Change(d, [base, sha], sha, base, f"{repo}@{ref.removeprefix('refs/heads/')}"))
         if not change.files:
             return
         with lock:
-            muted, reported = store.muted(repo), store.reported(repo, change)
+            muted, reported = store.muted(repo), () if whole else store.reported(repo, change)
         with serve(prof, store) as (url, _):
             findings, stats = review.run(change, url, prof, prof.get("context", "cross"), "", muted, reported)
         with lock:  # the controller's threads share this connection
@@ -309,6 +326,8 @@ def reviewer(app, source, store, lock, prof, name, repos):
         while True:
             *args, since = todo.get()
             try:
+                if OFF().exists():
+                    raise ModelError("reviews are turned off (cci ci review on)")
                 one(*args)
             except ModelError as e:  # cci never loads the model itself: wait for someone to, for half a day
                 if time.time() - since < 12 * 3600:
