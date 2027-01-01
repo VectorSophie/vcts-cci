@@ -46,6 +46,10 @@ memory_gb = 28        # leave some for the VM itself
 app_id = 12345
 app_key = "~/.config/vcts-cci/app.pem"     # mode 600
 repos = ["owner/name"]                     # nothing else is polled
+poll_seconds = 15                          # default 60; an unchanged answer does not count against the rate limit
+review = true                              # or a list of repos: a neutral "cci / review" check on every branch push
+review_model = "general"                   # a [models.NAME]; default general
+limits = { log_days = 365 }                # any row of the table of limits below, by its key in ci.LIMITS
 ```
 
 A repository's jobs are in `.cci/ci.toml`, or in `~/.config/vcts-cci/ci/owner__name.toml` on the controller, which wins. The second place is for trying a migration without touching the repository.
@@ -67,6 +71,42 @@ profile = "large"
 artifacts = ["target/distrib/*"]
 run = "cmd //c build.bat"
 ```
+
+More keys:
+
+```toml
+[job.docs]
+paths = ["docs/*", "*.md"]            # a branch push runs it only if a changed file matches; * also crosses /
+run = "make docs"
+
+[job.nightly]
+schedule = "03:30"                    # once a day at this time on the controller's clock, on the default branch
+run = "make soak"
+
+[job.publish]
+tags = ["v*"]
+secrets = ["CARGO_TOKEN"]             # environment variables from the controller's secrets.toml
+artifacts = ["dist/*"]
+release = true                        # the artifacts become files of a draft release for the tag
+run = "make dist && cargo publish"
+```
+
+`paths` is judged against the previous head of the branch, or the default branch for a new one. When GitHub cannot say what changed, the job runs. Tags ignore it.
+
+A job with `schedule` runs only then, unless it also lists `branches`. If the controller was down at that time, the job runs when it is back, once.
+
+**Secrets** are in `~/.config/vcts-cci/secrets.toml`, mode 600, one table per repository:
+
+```toml
+["owner/name"]
+CARGO_TOKEN = "..."
+```
+
+Only trusted runs get them: the default branch, tags, scheduled jobs and `cci ci run --trust`. Any other run starts without them, as a fork does on GitHub. A trusted run that names a secret the file lacks fails before it starts. They travel to the worker as a file inside the job's bundle and are removed with the job. Their values, and each line of a multi-line one, are replaced by `***` in the stored log and in what GitHub gets; an encoded copy (base64, say) is not recognised. A secret shorter than 6 characters is refused, since masking one would shred the log and not masking it would leak it. Windows jobs cannot have secrets, because nothing there separates a job from what earlier jobs left in the account. Whoever can push the default branch can print a secret with a job that encodes it, as on any CI.
+
+**Releases.** After a `release = true` job succeeds for a tag, the controller attaches the regular files of its artifacts, by base name, to the release of that tag, and makes a draft one if there is none. It never publishes and never replaces a file already there. The App needs *Contents: read and write* for this, which is asked for only at that moment; without it the job ends as failed with a note, and the artifact is still kept.
+
+**A job the worker let down** (ssh cut off, worker gone) is queued once more. A job that fails by its own commands is not.
 
 A job with `tags` runs only for a new tag that matches one of them, unless it also lists `branches`. A job without `tags` never runs for a tag. Tags count as trusted, like the default branch: whoever can push one can push that too.
 
@@ -129,8 +169,18 @@ What stays on GitHub: Windows and macOS builds, ARM, anything with signing or pu
 | VectorSophie | stay | scheduled commits with a write token |
 | forks of other projects | stay | upstream's workflows |
 
+### The reviewer as a check
+
+With `review` set, every branch push of a listed repository is reviewed from the commit it shares with its previous head (or with the default branch) and published as a check named `cci / review`. It is always neutral: findings are annotations on the changed lines, and each carries the `cci feedback ID label` command that mutes it. Reviews run one at a time. `cci` still never loads a model: a review waits, up to half a day, until the model answers. Reviews that had not started are lost when the controller restarts.
+
+When the pushed commit is the head of an open pull request, the same findings also go on it as one comment, which the next push rewrites. This needs the GitHub App's "Pull requests: read and write" permission; without it the controller logs `no review comment` and the check stands alone. With that permission a pull request is also reviewed whole on every push, from where it left its target branch, so the comment always covers all of it; this costs model time in proportion to the pull request, not the push.
+
+`cci ci review off` makes reviews wait (up to half a day each) and `cci ci review on` lets them run again; neither needs a restart, and a review in progress finishes. If the review model's profile has `unload = "URL"`, `off` also sends it an empty POST so the model's server gives its GPU back at once, for example `http://HOST:8013/api/models/unload/NAME` on llama-swap.
+
+`lenses = ["", "logic", "failure", "boundary", "contract"]` in a model's table runs one pass per lens over the same code and shows overlapping findings once. It costs that many times the calls.
+
 ## Not built
 
-CI has no services beside a job, no Docker inside a job, no matrix and no dependencies between jobs. There is no macOS worker, and jobs get no secrets: publishing a release is left to a person, or to a script run outside CI with the artifacts. The reviewer does not run as a check yet and does not post to GitHub.
+CI has no services beside a job, no Docker inside a job, no matrix and no dependencies between jobs. There is no macOS worker. Releases are drafts that a person publishes. The reviewer's check does not block anything.
 
 There is no timer and no training job. Before nightly training is switched on it needs, at least: a lock and job record as `Store.job` has now, a stop time inside the 00:00 to 06:00 KST window, a GPU reservation through the host's existing queue, a promotion gate on held-out cases, and a rollback that has been exercised.

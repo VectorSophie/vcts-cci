@@ -63,6 +63,8 @@ def run(a, cfg):
     def one(item, base):
         key, p = item
         t = time.time()
+        if a.skip and a.skip in key:
+            return {"key": key, "error": "skipped"}
         try:
             change = diff.load_range(ROOT / "repos" / key, f"{p['base']}...{p['head']}")
             found, stats = review.run(change, base, prof, "cross")
@@ -136,6 +138,7 @@ def main():
     r.add_argument("out")
     r.add_argument("-V", action="store_true", help="skip the second look")
     r.add_argument("-j", type=int, default=6)
+    r.add_argument("--skip", help="leave out pull requests whose key contains this (one has 408 files)")
     m = s.add_parser("match")
     m.add_argument("judge")
     m.add_argument("files", nargs="+")

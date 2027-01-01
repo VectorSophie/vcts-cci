@@ -290,6 +290,16 @@ class EndToEnd(Base):
         with self.assertRaises(SystemExit):
             self.cci("feedback", "1", "meh")
 
+    def test_lenses_add_passes_and_the_same_lines_show_once(self):
+        cfg = Path(os.environ["CCI_CONFIG"])
+        cfg.write_text(cfg.read_text() + 'lenses = ["", "failure"]\n')
+        yes = {"reasoning": "r", "real": True}
+        _, r = self.review({"findings": [GOOD]}, {"findings": [GOOD | {"category": "error-handling", "issue": "again"}]}, yes)
+        self.assertEqual((len(r["findings"]), r["stats"]["calls"], self.replies), (1, 3, []))
+        cfg.write_text(cfg.read_text().replace('"failure"', '"vibes"'))
+        with self.assertRaises(SystemExit):
+            self.review()
+
     def test_second_look_can_refute(self):
         _, r = self.review({"findings": [GOOD]}, {"reasoning": "no", "real": False})
         self.assertEqual(r["findings"], [])

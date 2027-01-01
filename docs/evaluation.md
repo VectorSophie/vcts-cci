@@ -89,6 +89,23 @@ Qwen4 has two runs per row, the 4B one. The intervals resample pull requests.
 - Low recall is partly by design. The prompt asks only for defects, while 52% of the benchmark is low severity and a third is about tests, documentation, maintainability and similar. But Qwen4 also finds only 10 to 17 of the 127 correctness bugs and 1 of 27 security ones.
 - It stops early. Qwen4 returned no finding for 14 and 15 of the 25 pull requests, all of which have confirmed ones. Four runs together found 45 different findings against 21 to 29 in any one, so repeated passes are the cheapest thing to try next.
 
+### Lenses and thinking, 2027-01-01
+
+Run on the GPU host itself against Qwen4's own port, second look on, 16,000-token budget, one run each. The 408-file pull request is left out of this table because the thinking run could not finish it in an hour; the other 24 hold 336 confirmed findings.
+
+| Setup | Findings | Match a confirmed one | Confirmed ones found | Pull requests with no finding | Calls | Model time |
+|---|---|---|---|---|---|---|
+| One pass, as before | 29 | 19 | 18 (5.4%) | 16 | 134 | 746 s |
+| Five lenses (`""`, logic, failure, boundary, contract) | 59 | 37 | 32 (9.5%) | 12 | 451 | 3,419 s |
+| One pass with thinking on, 16,000 output tokens | 36 | 26 | 27 (8.0%) | 12 | 108 | 6,931 s |
+
+With all 25 pull requests the first two rows are 36 findings, 19 matched, 18 of 342 found, and 72, 38 and 33 of 342.
+
+- **Lenses nearly double what is found and the share that matches stays the same** (66% and 63%). The plain pass still produces most of what is shown, 40 of 72, because it runs first and later passes that land on the same lines count as duplicates. `contract` showed nothing of its own. The live profile runs the other four.
+- **Thinking helps about as much per finding and more per call, and is not usable yet.** 72% of its findings matched. But 21 of its 108 calls used all 16,000 tokens before answering, so those files were not reviewed at all, and it took nine times the model time of the plain run.
+- Both still miss nine confirmed findings in ten. One prompt over a piece of the diff is the limit here more than the pass count is.
+- Lenses with thinking, a second model, and repeated runs to measure noise were not done. Earlier pairs of identical runs differed by 3 to 4 matches, so the lens gain is outside that and the thinking gain is only probably so.
+
 Limits: Qwen4 was its own judge for matching. Of 12 matches read by hand, 10 were right, so recall may be slightly overstated. The official scoring also classifies unmatched findings with a much larger model; that was not done, and these numbers cannot be compared with the leaderboard. The pull requests are public, so either model may have seen the code. For one 408-file pull request the 4B needed a longer context than first configured, and dropped connections were retried.
 
 That pull request also took `cci` 109 seconds just to gather context, before any model call.
