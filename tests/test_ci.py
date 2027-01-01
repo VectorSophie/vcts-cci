@@ -243,6 +243,9 @@ class Features(unittest.TestCase):
             ci.load_secrets("o/r", ["NOPE"])
         with self.assertRaises(ci.SpecError):
             ci.load_secrets("other/r", ["TOKEN"])
+        sec.write_text(sec.read_text() + 'PIN = "1234"\n')
+        with self.assertRaises(ci.SpecError):
+            ci.load_secrets("o/r", ["PIN"])   # too short to mask
         got = ci.load_secrets("o/r", ["TOKEN", "KEY"])
         r = Path(self.tmp.name, "r")
         subprocess.run(["git", "init", "-q", str(r)], check=True)

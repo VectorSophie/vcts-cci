@@ -271,6 +271,9 @@ def load_secrets(repo, names):
     have = tomllib.loads(p.read_text()).get(repo, {})
     if missing := [n for n in names if not isinstance(have.get(n), str) or not have[n]]:
         raise SpecError(f"secret {missing[0]} is not set for {repo} in {p}")
+    if short := [n for n in names if len(have[n]) < 6]:
+        # mask() leaves shorter strings alone, because replacing them would shred the log; so they may not be secrets here
+        raise SpecError(f"secret {short[0]} is shorter than 6 characters and could not be kept out of the log")
     return {n: have[n] for n in names}
 
 
