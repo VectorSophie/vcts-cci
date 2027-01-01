@@ -351,16 +351,25 @@ class Features(unittest.TestCase):
         old = app.diff.collect
         app.diff.collect = collect
         self.addCleanup(setattr, app.diff, "collect", old)
-        with contextlib.redirect_stdout(io.StringIO()):
-            cli.cmd_ci(argparse.Namespace(do="review", to="off"), {"models": {}}, None)
-        self.assertTrue(app.OFF().exists())
-        rev = app.reviewer(gh, lambda repo, sha: "d", None, threading.Lock(), {"model": "m"}, "m", True)
+        def switch(to):
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.cmd_ci(argparse.Namespace(do="review", to=to), {"models": {}}, None)
+        switch("halt")
+        store = make(self.tmp.name)
+        rev = app.reviewer(gh, lambda repo, sha: "d", store, threading.Lock(), {"model": "m"}, "m", True)
         real, app.time.sleep = time.sleep, lambda s: real(0.05)  # the wait between tries
         self.addCleanup(setattr, app.time, "sleep", real)
-        rev("o/r", "pushed-from", "h", "refs/heads/x")
+        rev("o/r", "pushed-from", "older", "refs/heads/x")
+        rev("o/r", "later", "h", "refs/heads/x")  # the branch waits once, at its newest commit
         self.assertFalse(seen.wait(0.3))
-        app.OFF().unlink()
+        self.assertEqual([tuple(r) for r in store.db.execute("SELECT base, sha FROM review_todo")], [("pushed-from", "h")])
+        switch("on")
         self.assertTrue(seen.wait(5))
+        self.assertEqual(got, ["fork"])
+        switch("off")  # off drops what comes
+        rev("o/r", "a", "h", "refs/heads/y")
+        real(0.3)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM review_todo").fetchone()[0], 0)
         self.assertEqual(got, ["fork"])
 
     def test_limits_come_from_the_config(self):
