@@ -160,6 +160,162 @@ class Queue(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in art.iterdir()), ["notes.txt", "x.tar.gz"])
 
 
+class Features(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.c = ci.Controller(make(self.tmp.name), None)
+
+    def test_new_keys_are_checked(self):
+        for body in ('schedule="25:00"', 'schedule="3am"', 'secrets=["CCI_X"]', 'secrets=["A B"]', 'os="windows"\nsecrets=["A"]', 'release=true',
+                     'release=true\nartifacts=["a"]', 'release="yes"\nartifacts=["a"]\ntags=["v*"]', 'paths=["-x"]'):
+            with self.assertRaises(ci.SpecError, msg=body):
+                ci.parse_spec('[job.t]\nrun="x"\n' + body)
+        ci.parse_spec('[job.t]\nrun="x"\nschedule="03:30"\nsecrets=["TOKEN"]\nrelease=true\nartifacts=["a"]\ntags=["v*"]\npaths=["src/*"]')
+
+    def test_paths_and_schedule_decide_what_a_push_runs(self):
+        docs = ci.parse_spec('[job.t]\nrun="x"\npaths=["src/*", "*.toml"]')["t"]
+        self.assertEqual([ci.wanted(docs, "refs/heads/m", ch) for ch in (["README.md"], ["docs/a.md", "src/a/b.py"], ["x.toml"], [], None)],
+                         [False, True, True, False, True])
+        nightly = ci.parse_spec('[job.t]\nrun="x"\nschedule="03:00"')["t"]
+        both = ci.parse_spec('[job.t]\nrun="x"\nschedule="03:00"\nbranches=["main"]')["t"]
+        self.assertEqual([ci.wanted(nightly, "refs/heads/main"), ci.wanted(both, "refs/heads/main")], [False, True])
+
+    def test_push_is_compared_once_and_reviewed(self):
+        class Src:
+            spec = staticmethod(lambda repo, sha: ci.parse_spec(JOB + 'paths=["src/*"]\n[job.all]\nrun="x"\n'))
+        asked, reviews = [], []
+
+        def compare(old, new):
+            asked.append((old[0], new[0]))
+            if new[0] == "d":
+                raise RuntimeError("api down")
+            return (["docs/x.md"] if new[0] == "b" else ["src/x.py"]), old
+        go = lambda heads: app.queue(self.c, Src, "o/r", heads, "main", compare, lambda *a: reviews.append(a[1][0] + a[2][0]))
+        go({"refs/heads/main": "a" * 40})
+        go({"refs/heads/main": "b" * 40, "refs/tags/v1": "b" * 40})
+        go({"refs/heads/main": "b" * 40, "refs/heads/f": "c" * 40})   # a new branch is compared with the default one
+        go({"refs/heads/main": "d" * 40, "refs/heads/f": "c" * 40})   # not knowing what changed runs everything
+        self.assertEqual(asked, [("a", "b"), ("b", "c"), ("b", "d")])
+        self.assertEqual([(r["sha"][0], r["name"]) for r in self.c.q("SELECT sha, name FROM ci ORDER BY id")],
+                         [("b", "all"), ("c", "t"), ("c", "all"), ("d", "t"), ("d", "all")])
+        self.assertEqual(reviews, ["ab", "bc"])
+
+    def test_schedule_runs_once_a_day_and_catches_up(self):
+        import time
+        class Src:
+            spec = staticmethod(lambda repo, sha: ci.parse_spec(JOB + '[job.night]\nrun="x"\nschedule="03:00"\n'))
+        at = lambda h, day=15: time.mktime((2027, 1, day, h, 0, 0, 0, 0, -1))
+        for now in (at(2), at(4), at(5), at(23)):
+            app.scheduled(self.c, Src, "o/r", "main", "a" * 40, now)
+            for r in self.c.q("SELECT id FROM ci WHERE queued > ?", time.time() - 60):  # rows are stamped with the real clock
+                self.c.set(r["id"], queued=now)
+        self.assertEqual([tuple(r) for r in self.c.q("SELECT name, event, trusted, ref FROM ci")], [("night", "schedule", 1, "refs/heads/main")])
+        app.scheduled(self.c, Src, "o/r", "main", "b" * 40, at(9, 16))
+        self.assertEqual(self.c.q("SELECT count(*) n FROM ci")[0]["n"], 2)
+
+    def test_worker_trouble_is_tried_once_more(self):
+        i = self.c.submit("o/r", "a" * 40, "refs/heads/x", "push", ci.parse_spec(JOB), False)[0]
+        w = self.c.workers["w"]
+        w.run = lambda *a, **k: None
+
+        def boom(jid, w):
+            raise subprocess.TimeoutExpired("ssh", 1)
+        self.c.attempt = boom
+        got = []
+        for attempt in (1, 2):
+            self.c.set(i, state="running", attempt=attempt)
+            self.c.execute(i, w)
+            got.append(tuple(self.c.q("SELECT state, conclusion FROM ci WHERE id=?", i)[0]))
+        self.assertEqual(got, [("queued", None), ("done", "failure")])
+
+    def test_secrets_reach_trusted_jobs_only_and_stay_out_of_logs(self):
+        cfg = Path(self.tmp.name, "config.toml")
+        os.environ["CCI_CONFIG"] = str(cfg)
+        self.addCleanup(os.environ.pop, "CCI_CONFIG")
+        sec = cfg.with_name("secrets.toml")
+        value = "p@ss'word $(id) \"x\""
+        sec.write_text('["o/r"]\nTOKEN = %s\nKEY = "line-one-1\\nline-two-2"\n' % json.dumps(value))
+        with self.assertRaises(ci.SpecError):
+            ci.load_secrets("o/r", ["TOKEN"])   # readable by others
+        sec.chmod(0o600)
+        with self.assertRaises(ci.SpecError):
+            ci.load_secrets("o/r", ["NOPE"])
+        with self.assertRaises(ci.SpecError):
+            ci.load_secrets("other/r", ["TOKEN"])
+        got = ci.load_secrets("o/r", ["TOKEN", "KEY"])
+        r = Path(self.tmp.name, "r")
+        subprocess.run(["git", "init", "-q", str(r)], check=True)
+        subprocess.run(["git", "-C", str(r), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "1", "--allow-empty"], check=True)
+        subprocess.run(["git", "-C", str(r), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
+        sha = subprocess.run(["git", "-C", str(r), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        packed = []
+        real = ci.pack
+        ci.pack = lambda *a: (packed.append(a[5]), a[3].write_bytes(b''))
+        self.addCleanup(setattr, ci, "pack", real)
+        self.c.source = lambda repo, sha: r
+        self.c.workers["w"].popen = lambda *a, **k: subprocess.Popen(["printf", "%s", f"key line-two-2 and {value}\n"], stdout=subprocess.PIPE)
+        self.c.workers["w"].run = lambda *a, **k: subprocess.run(["true"], capture_output=True)
+        spec = ci.parse_spec(JOB + 'secrets=["TOKEN", "KEY"]\n')
+        for trusted in (False, True):
+            i = self.c.submit("o/r", sha, "refs/heads/x", "manual", spec, trusted)[0]
+            self.c.set(i, started=1.0)
+            self.c.attempt(i, self.c.workers["w"])
+        self.assertEqual(packed, [{}, got])
+        self.assertIn(value, self.c.log(i - 1))   # an untrusted run never had it; what it prints is its own text
+        self.assertEqual(self.c.log(i), "key *** and ***\n")
+        real(r, sha, {"run": "x"}, Path(self.tmp.name, "b.tar"), ci.ENTRY, got)
+        subprocess.run(["tar", "xf", "b.tar", "secrets.env"], cwd=self.tmp.name, check=True)
+        out = subprocess.run(["bash", "-c", '. ./secrets.env; printf "%s|%s" "$TOKEN" "$KEY"'], cwd=self.tmp.name, capture_output=True, text=True).stdout
+        self.assertEqual(out, value + "|line-one-1\nline-two-2")
+
+    def test_release_attaches_plain_files_to_a_draft(self):
+        t = Path(self.tmp.name)
+        (t / "d/sub").mkdir(parents=True)
+        (t / "d/sub/app 1.0.msi").write_bytes(b"MSI")
+        (t / "d/old.txt").write_bytes(b"old")
+        os.symlink("/etc/passwd", t / "d/link")
+        subprocess.run(["tar", "czf", "a.tar.gz", "-C", "d", "."], cwd=t, check=True)
+        self.assertEqual(sorted(ci.assets(t / "a.tar.gz")), [("app_1.0.msi", b"MSI"), ("old.txt", b"old")])
+        calls = []
+
+        class H(BaseHTTPRequestHandler):
+            def do(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                calls.append((self.command, self.path, body))
+                data = {"id": 7, "token": "inst"}
+                if self.path.startswith("/repos/o/r/releases?"):
+                    data = [{"id": 9, "tag_name": "v1", "draft": True, "assets": [{"name": "old.txt"}]}] if len(calls) > 6 else []
+                elif self.path == "/repos/o/r/releases":
+                    data = {"id": 9, "draft": True, "assets": []}
+                data = json.dumps(data).encode()
+                self.send_response(200), self.send_header("Content-Length", str(len(data))), self.end_headers(), self.wfile.write(data)
+            do_GET = do_POST = do
+            log_message = lambda *a: None
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close), self.addCleanup(srv.shutdown)
+        key = t / "k.pem"
+        subprocess.run(["openssl", "genrsa", "-out", str(key), "2048"], check=True, capture_output=True)
+        key.chmod(0o600)
+        url = f"http://127.0.0.1:{srv.server_port}"
+        a = app.App(1, str(key), url, url + "/up")
+        row = {"repo": "o/r", "ref": "refs/tags/v1"}
+        self.assertEqual(a.release(row, t / "a.tar.gz"), "2 file(s) added to draft release v1")
+        self.assertEqual(a.release(row, t / "a.tar.gz"), "1 file(s) added to draft release v1, 1 already there")
+        self.assertIn(("POST", "/up/repos/o/r/releases/9/assets?name=app_1.0.msi", b"MSI"), calls)
+        self.assertEqual(json.loads(next(b for m, p, b in calls if p.endswith("access_tokens")))["permissions"]["contents"], "write")
+        self.assertEqual(json.loads(next(b for m, p, b in calls if p == "/repos/o/r/releases"))["draft"], True)
+
+    def test_limits_come_from_the_config(self):
+        old = dict(ci.LIMITS)
+        self.addCleanup(ci.LIMITS.update, old)
+        st = make(self.tmp.name)
+        st.cfg["ci"] = {"limits": {"log_days": 365, "nonsense": 1, "logs_gb": "big"}}
+        ci.Controller(st, None)
+        self.assertEqual((ci.LIMITS["log_days"], ci.LIMITS["logs_gb"], "nonsense" in ci.LIMITS), (365, old["logs_gb"], False))
+
+
 class Bundle(unittest.TestCase):
     def test_entry_script_runs_the_commit(self):
         with tempfile.TemporaryDirectory() as t:

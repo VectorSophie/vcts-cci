@@ -150,11 +150,17 @@ def cmd_ci(a, cfg, store):
     conf = cfg.get("ci", {})
     gh = app.App(conf["app_id"], conf["app_key"]) if conf.get("app_id") else None
     source = app.Source(store, gh)
-    c = ci.Controller(store, source, gh.report if gh else None)
+    c = ci.Controller(store, source, gh.report if gh else None, gh.release if gh else None)
     if a.do == "serve":
         if not gh:
             raise SystemExit("serve needs app_id and app_key under [ci]; see docs/operations.md")
-        c.loop(app.poller(gh, source, conf.get("repos", [])), conf.get("poll_seconds", 60))
+        rev = None
+        if conf.get("review"):  # true for every polled repository, or a list of them
+            name = conf.get("review_model", "general")
+            if name not in cfg["models"]:
+                raise SystemExit(f"[ci] review needs [models.{name}] in {config_path()}")
+            rev = app.reviewer(gh, source, store, c.dblock, {"model": name} | cfg["models"][name], name, conf["review"])
+        c.loop(app.poller(gh, source, conf.get("repos", []), rev), conf.get("poll_seconds", 60))
     elif a.do == "work":
         c.loop(until_idle=True)
         a.id = None

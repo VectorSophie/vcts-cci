@@ -8,9 +8,12 @@ import subprocess
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
-from .ci import SpecError, parse_spec
+from . import diff, github, review
+from .ci import SpecError, assets, parse_spec
+from .model import ModelError, serve
 from .store import GB, config_path, tree_size
 
 API = "https://api.github.com"
@@ -21,8 +24,8 @@ stamp = lambda t: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 class App:
     """Authenticates as a GitHub App. The private key stays on the controller; tokens last an hour and are held in memory."""
 
-    def __init__(self, app_id, key, api=API):
-        self.id, self.key, self.api = str(app_id), os.path.expanduser(key), api
+    def __init__(self, app_id, key, api=API, uploads="https://uploads.github.com"):
+        self.id, self.key, self.api, self.uploads = str(app_id), os.path.expanduser(key), api, uploads
         self.tokens, self.etags = {}, {}
         if os.stat(self.key).st_mode & 0o077:
             raise SystemExit(f"{self.key} is readable by others; chmod 600 it")
@@ -51,16 +54,43 @@ class App:
                 return None
             raise RuntimeError(f"{method} {path}: {e.code} {e.read()[:200].decode(errors='replace')}")
 
-    def token(self, repo):
-        """A token for this one repository, with only what the controller uses."""
-        tok, until = self.tokens.get(repo, ("", 0))
+    def token(self, repo, contents="read"):
+        """A token for this one repository, with only what the controller uses. Only a release upload asks to write contents."""
+        tok, until = self.tokens.get((repo, contents), ("", 0))
         if time.time() > until - 300:
             inst = self.call("GET", f"/repos/{repo}/installation")["id"]
             r = self.call("POST", f"/app/installations/{inst}/access_tokens",
-                          {"repositories": [repo.split("/")[1]], "permissions": {"checks": "write", "contents": "read", "metadata": "read"}})
+                          {"repositories": [repo.split("/")[1]], "permissions": {"checks": "write", "contents": contents, "metadata": "read"}})
             tok, until = r["token"], time.time() + 3600
-            self.tokens[repo] = (tok, until)
+            self.tokens[(repo, contents)] = (tok, until)
         return tok
+
+    def release(self, row, artifact):
+        """Attach a tag job's files to a draft release for the tag, making the draft if there is none. A person publishes it."""
+        repo, tag = row["repo"], row["ref"].removeprefix("refs/tags/")
+        try:
+            tok = self.token(repo, "write")
+        except RuntimeError as e:
+            raise RuntimeError(f"the App needs Contents: read and write on {repo} ({str(e)[:80]})")
+        rel = next((r for r in self.call("GET", f"/repos/{repo}/releases?per_page=30", token=tok) if r["tag_name"] == tag), None) \
+            or self.call("POST", f"/repos/{repo}/releases", {"tag_name": tag, "name": tag, "draft": True}, tok)
+        have, sent = {a["name"] for a in rel.get("assets", [])}, []
+        for name, data in assets(artifact):
+            if name in have:  # a second run does not replace what a person may already have checked
+                continue
+            req = urllib.request.Request(f"{self.uploads}/repos/{repo}/releases/{rel['id']}/assets?name={urllib.parse.quote(name)}", data, method="POST",
+                                         headers={"Authorization": f"Bearer {tok}", "Content-Type": "application/octet-stream", "User-Agent": "vcts-cci"})
+            try:
+                urllib.request.urlopen(req, timeout=900).close()
+            except urllib.error.HTTPError as e:
+                raise RuntimeError(f"{name}: {e.code} {e.read()[:120].decode(errors='replace')}")
+            sent.append(name)
+        return f"{len(sent)} file(s) added to {'draft ' if rel.get('draft') else ''}release {tag}" + (f", {len(have)} already there" if have else "")
+
+    def annotate(self, repo, sha, name, title, summary, annotations):
+        """A finished, neutral check run: it informs and never blocks."""
+        return self.call("POST", f"/repos/{repo}/check-runs", {"name": name, "head_sha": sha, "status": "completed", "conclusion": "neutral",
+                         "output": {"title": title[:200], "summary": summary[:60000], "annotations": annotations[:50]}}, self.token(repo))["id"]
 
     def report(self, row, log):
         body = {"name": f"cci / {row['name']}", "head_sha": row["sha"], "external_id": str(row["id"]),
@@ -129,13 +159,19 @@ class Source:
 TAGS = "refs/tags/"
 
 
-def poller(app, source, repos):
+def poller(app, source, repos, review=None):
     """Queue jobs for branch heads that moved and for new tags. A repository's first poll only records where its refs are.
 
     Pull requests from the same repository are covered by the push of their branch. Forks are never run automatically:
     their code is a stranger's, and `cci ci run` can start one by hand after a look at it.
     """
-    default = {}
+    default, head = {}, {}
+
+    def compare(repo, old, new):
+        """(files the push changed or None if too many to list, the commit both sides share)."""
+        r = app.call("GET", f"/repos/{repo}/compare/{old}...{new}?per_page=100", token=app.token(repo))
+        files = [f["filename"] for f in r.get("files", [])]
+        return (files if len(files) < 300 else None), r["merge_base_commit"]["sha"]
 
     def poll(c):
         for repo in repos:
@@ -143,6 +179,8 @@ def poller(app, source, repos):
             info = app.call("GET", f"/repos/{repo}", token=tok, etag=True)
             if info:
                 default[repo] = info["default_branch"]
+            if head.get(repo):
+                scheduled(c, source, repo, default[repo], head[repo])
             path = f"/repos/{repo}/branches?per_page=100"
             heads = app.call("GET", path, token=tok, etag=True)  # ponytail: first 100 branches and tags; paginate when a repo has more
             tpath = f"/repos/{repo}/tags?per_page=100"
@@ -153,8 +191,9 @@ def poller(app, source, repos):
             heads = heads if heads is not None else app.call("GET", path, token=tok)
             tags = tags if tags is not None else app.call("GET", tpath, token=tok)
             refs = {f"refs/heads/{b['name']}": b["commit"]["sha"] for b in heads or []} | {f"refs/tags/{t['name']}": t["commit"]["sha"] for t in tags or []}
+            head[repo] = refs.get(f"refs/heads/{default.get(repo)}")
             try:
-                queue(c, source, repo, refs, default.get(repo))
+                queue(c, source, repo, refs, default.get(repo), lambda old, new, repo=repo: compare(repo, old, new), review)
             except Exception:
                 app.etags.pop(path, None)  # look again next time instead of losing this push
                 app.etags.pop(tpath, None)
@@ -162,7 +201,24 @@ def poller(app, source, repos):
     return poll
 
 
-def queue(c, source, repo, heads, default):
+def scheduled(c, source, repo, branch, sha, now=None):
+    """Queue the default branch's jobs whose daily `schedule` time has passed today and that have not been queued since.
+    A controller that was down at that time runs them when it is back."""
+    now = now or time.time()
+    try:
+        jobs = source.spec(repo, sha) or {}
+    except SpecError:
+        return  # the push that brought the broken file already reported it
+    for name, spec in jobs.items():
+        if spec["schedule"]:
+            h, m = map(int, spec["schedule"].split(":"))
+            due = time.mktime((*time.localtime(now)[:3], h, m, 0, 0, 0, -1))
+            if due <= now and not c.q("SELECT 1 FROM ci WHERE repo=? AND name=? AND event='schedule' AND queued>=?", repo, name, due):
+                c.submit(repo, sha, f"refs/heads/{branch}", "schedule", {name: spec}, trusted=True)
+
+
+def queue(c, source, repo, heads, default, compare=None, review=None):
+    """`compare(old, new)` tells what a push changed; without it every job runs. `review(repo, base, sha, ref)` takes branch pushes."""
     seen = {r["ref"]: r["sha"] for r in c.q("SELECT ref, sha FROM ci_seen WHERE repo=?", repo)}
     # The bare prefix marks that tags were polled before: a controller that only watched branches until now must not take every
     # old tag for a new one, and a repository's first tag still runs.
@@ -173,9 +229,18 @@ def queue(c, source, repo, heads, default):
         if seen and (tags_known or not ref.startswith(TAGS)):
             try:
                 jobs = source.spec(repo, sha)
+                changed = base = None
+                old = seen.get(ref) or heads.get(f"refs/heads/{default}")  # a new branch is measured against the default one
+                if compare and old and old != sha and not ref.startswith(TAGS) and (review or any(j["paths"] for j in (jobs or {}).values())):
+                    try:
+                        changed, base = compare(old, sha)
+                    except Exception as e:  # not knowing is not a reason to skip a job
+                        print(f"compare failed for {repo} {ref}: {str(e)[:150]}", flush=True)
                 if jobs:
                     # a tag can only be pushed by someone who could push the default branch too
-                    c.submit(repo, sha, ref, "push", jobs, trusted=ref == f"refs/heads/{default}" or ref.startswith("refs/tags/"))
+                    c.submit(repo, sha, ref, "push", jobs, trusted=ref == f"refs/heads/{default}" or ref.startswith("refs/tags/"), changed=changed)
+                if review and base and base != sha:
+                    review(repo, base, sha, ref)
             except SpecError as e:
                 c.q("INSERT INTO ci(repo,sha,ref,event,name,spec,trusted,state,conclusion,note,queued,ended) VALUES(?,?,?,'push','config','{}',0,'done','failure',?,?,?)",
                     repo, sha, ref, f".cci/ci.toml: {e}", time.time(), time.time())
@@ -183,3 +248,52 @@ def queue(c, source, repo, heads, default):
     c.q("INSERT OR IGNORE INTO ci_seen VALUES(?,?,'')", repo, TAGS)
     for ref in seen.keys() - heads.keys() - {TAGS}:
         c.q("DELETE FROM ci_seen WHERE repo=? AND ref=?", repo, ref)
+
+
+def reviewer(app, source, store, lock, prof, name, repos):
+    """`review(repo, base, sha, ref)` for the poller: reviews each push in the background and publishes a neutral check run.
+
+    One at a time, so the model serves one review. shortcut: the waiting list is in memory, so a restart drops reviews that
+    had not started; keep it in the database if that ever loses one that mattered."""
+    import queue as _q
+    todo = _q.Queue()
+
+    def one(repo, base, sha, ref):
+        d = source(repo, base)
+        source(repo, sha)
+        change = diff.collect(diff.Change(d, [base, sha], sha, base, f"{repo}@{ref.removeprefix('refs/heads/')}"))
+        if not change.files:
+            return
+        with lock:
+            muted, reported = store.muted(repo), store.reported(repo, change)
+        with serve(prof, store) as (url, _):
+            findings, stats = review.run(change, url, prof, prof.get("context", "cross"), "", muted, reported)
+        with lock:  # the controller's threads share this connection
+            store.save_review(repo, change, name, prof.get("context", "cross"), stats, findings)
+        shown = [f for f in findings if f["state"] == "shown"]
+        notes = [{"path": f["file"], "start_line": f["line_start"], "end_line": f["line_end"],
+                  "annotation_level": "warning" if f["severity"] == "high" else "notice", "title": github.clean(f["issue"])[:250],
+                  "message": github.clean(f"{f['failure']}\n\n{f['severity']} {f['category']}. Label it: cci feedback {f['id']} accepted|false_positive|rejected"
+                                          + (f"\n\nPossible fix:\n{f['suggestion']}" if f["suggestion"].strip() else ""))[:60000]} for f in shown]
+        held = len(findings) - len(shown)
+        summary = (f"{len(shown)} finding(s) in {len(change.files)} file(s) since `{base[:8]}`, by {prof['model']}. Advisory: it misses most problems, "
+                   f"so no finding does not mean the change is fine.") + (f"\n\n{held} more were withheld by the checks or the second look." if held else "")
+        if change.omitted:
+            summary += "\n\nNot reviewed:\n" + "\n".join(f"- `{p}`: {why}" for p, why in change.omitted[:30])
+        app.annotate(repo, sha, "cci / review", f"{len(shown)} finding(s)", summary, notes)
+
+    def work():
+        while True:
+            *args, since = todo.get()
+            try:
+                one(*args)
+            except ModelError as e:  # cci never loads the model itself: wait for someone to, for half a day
+                if time.time() - since < 12 * 3600:
+                    time.sleep(300)
+                    todo.put((*args, since))
+                else:
+                    print(f"review of {args[0]}@{args[2][:8]} dropped, the model never came: {str(e)[:150]}", flush=True)
+            except (Exception, SystemExit) as e:  # a broken review must not stop CI; SystemExit is how git reports
+                print(f"review of {args[0]}@{args[2][:8]} skipped: {type(e).__name__}: {str(e)[:200]}", flush=True)
+    threading.Thread(target=work, daemon=True).start()
+    return lambda repo, base, sha, ref: todo.put((repo, base, sha, ref, time.time())) if repos is True or repo in repos else None

@@ -15,13 +15,14 @@ import shlex
 import shutil
 import signal
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
 import tomllib
 from pathlib import Path
 
-from .store import GB, pid_born, tree_size
+from .store import GB, config_path, pid_born, tree_size
 
 MB = 10**6
 # cpus, memory GB, disk GB, processes
@@ -40,6 +41,7 @@ ENTRY = r"""set -eu
 export CI=true CCI=true GITHUB_WORKSPACE=/work RUNNER_TEMP=/tmp/runner DEBIAN_FRONTEND=noninteractive
 export GITHUB_SHA="$CCI_SHA" GITHUB_REF="$CCI_REF" GITHUB_REPOSITORY="$CCI_REPO"
 [ ! -f /in/cache.tar ] || tar xf /in/cache.tar -C / || echo "cci: cache unreadable, ignored"
+[ ! -f /in/secrets.env ] || . /in/secrets.env
 git config --system --add safe.directory '*'
 git init -q /work && cd /work
 git fetch -q --update-shallow /in/repo.git "$CCI_SHA" && git checkout -q "$CCI_SHA"
@@ -90,7 +92,7 @@ def parse_spec(text):
     if not isinstance(jobs, dict) or not 1 <= len(jobs) <= 20:
         raise SpecError("needs between 1 and 20 [job.NAME] tables")
     out = {}
-    known = {"run", "image", "profile", "timeout", "env", "artifacts", "cache", "branches", "tags", "os"}
+    known = {"run", "image", "profile", "timeout", "env", "artifacts", "cache", "branches", "tags", "os", "paths", "schedule", "secrets", "release"}
     for name, j in jobs.items():
         bad = lambda why: SpecError(f"job {name!r}: {why}")
         if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,40}", name) or not isinstance(j, dict):
@@ -101,7 +103,11 @@ def parse_spec(text):
             raise bad(f"os must be one of {', '.join(OSES)}")
         if j.get("os") == "windows" and {"image", "cache"} & set(j):
             raise bad("a windows job runs without a container: no image, and no cache (the worker's account keeps its own)")
-        j = {"image": "localhost/cci-base", "profile": "medium", "timeout": 30, "env": {}, "artifacts": [], "cache": [], "branches": [], "tags": [], "os": "linux"} | j
+        if j.get("os") == "windows" and j.get("secrets"):
+            # the account outlives the job there, so an earlier untrusted job could leave something that reads a later job's secrets
+            raise bad("a windows job gets no secrets: nothing separates it from what earlier jobs left in the worker's account")
+        j = {"image": "localhost/cci-base", "profile": "medium", "timeout": 30, "env": {}, "artifacts": [], "cache": [], "branches": [], "tags": [], "os": "linux",
+             "paths": [], "schedule": "", "secrets": [], "release": False} | j
         if not isinstance(j.get("run"), str) or not j["run"].strip():
             raise bad("needs a run script")
         if not isinstance(j["image"], str) or not re.fullmatch(r"[a-z0-9][\w./:@-]{0,200}", j["image"]):
@@ -112,20 +118,30 @@ def parse_spec(text):
             raise bad(f"timeout must be 1 to {LIMITS['max_timeout']} minutes")
         if not isinstance(j["env"], dict) or not all(re.fullmatch(r"[A-Za-z_]\w*", k) and not k.startswith("CCI") and isinstance(v, str) and "\0" not in v for k, v in j["env"].items()):
             raise bad("env must map names to strings")
-        for key in ("artifacts", "cache", "branches", "tags"):
+        for key in ("artifacts", "cache", "branches", "tags", "paths", "secrets"):
             if not isinstance(j[key], list) or not all(isinstance(x, str) and x and "\n" not in x and not x.startswith("-") for x in j[key]):
                 raise bad(f"{key} must be a list of strings")
         if not all(x.startswith("/") and ".." not in x for x in j["cache"]):
             raise bad("cache paths must be absolute")
+        if not all(re.fullmatch(r"[A-Za-z_]\w*", x) and not x.startswith("CCI") for x in j["secrets"]):
+            raise bad("secrets must be a list of variable names")
+        if not isinstance(j["schedule"], str) or j["schedule"] and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", j["schedule"]):
+            raise bad("schedule must be a time of day like 03:30")
+        if j["release"] not in (True, False) or j["release"] and not (j["artifacts"] and j["tags"]):
+            raise bad("release must be true or false, and needs artifacts and tags")
         out[name] = j
     return out
 
 
-def wanted(spec, ref):
-    """Whether a pushed ref runs this job: a tag only runs jobs whose `tags` match it, a branch those it is not filtered from."""
+def wanted(spec, ref, changed=None):
+    """Whether a pushed ref runs this job: a tag only runs jobs whose `tags` match it, a branch those it is not filtered from.
+
+    `changed` lists the files the push touched, or is None when that is not known, which runs the job."""
     if ref.startswith("refs/tags/"):
         return any(fnmatch.fnmatchcase(ref.removeprefix("refs/tags/"), t) for t in spec.get("tags", []))
-    if spec.get("tags") and not spec["branches"]:
+    if (spec.get("tags") or spec.get("schedule")) and not spec["branches"]:
+        return False
+    if spec.get("paths") and changed is not None and not any(fnmatch.fnmatchcase(f, p) for f in changed for p in spec["paths"]):
         return False
     return not spec["branches"] or ref.removeprefix("refs/heads/") in spec["branches"]
 
@@ -232,21 +248,62 @@ sudo podman network create --disable-dns -o isolate=true {c} >/dev/null
 exec {shlex.join(args)} 2>&1"""
 
 
-def pack(repo_dir, sha, spec, out, entry=ENTRY):
-    """A tar with a shallow bare repository holding one commit, the job script and the entry script."""
+def pack(repo_dir, sha, spec, out, entry=ENTRY, secrets=None):
+    """A tar with a shallow bare repository holding one commit, the job script and the entry script, and the job's secrets if any."""
     with tempfile.TemporaryDirectory() as t:
         t = Path(t)
         subprocess.run(["git", "init", "-q", "--bare", str(t / "repo.git")], check=True)
         subprocess.run(["git", "-C", str(t / "repo.git"), "fetch", "-q", "--depth=1", f"file://{repo_dir}", f"{sha}:refs/heads/cci"], check=True)
         (t / "job.sh").write_text(spec["run"])
         (t / "entry.sh").write_text(entry)
-        subprocess.run(["tar", "cf", str(out), "-C", str(t), "--owner=0", "--group=0", "--mode=a+rX", "repo.git", "job.sh", "entry.sh"], check=True)
+        more = []
+        if secrets:  # a file, not --env: the worker's process list shows a container's arguments
+            (t / "secrets.env").write_text("".join(f"export {k}={shlex.quote(v)}\n" for k, v in secrets.items()))
+            more = ["secrets.env"]
+        subprocess.run(["tar", "cf", str(out), "-C", str(t), "--owner=0", "--group=0", "--mode=a+rX", "repo.git", "job.sh", "entry.sh", *more], check=True)
+
+
+def load_secrets(repo, names):
+    """The named values from secrets.toml beside the config, under a ["owner/name"] table. Raises when one is missing."""
+    p = config_path().with_name("secrets.toml")
+    if not p.exists() or p.stat().st_mode & 0o077:
+        raise SpecError(f"{p} is missing or readable by others; chmod 600 it")
+    have = tomllib.loads(p.read_text()).get(repo, {})
+    if missing := [n for n in names if not isinstance(have.get(n), str) or not have[n]]:
+        raise SpecError(f"secret {missing[0]} is not set for {repo} in {p}")
+    return {n: have[n] for n in names}
+
+
+def mask(log, secrets):
+    """Replace secret values in a finished log, which is also what GitHub gets. Lines of a multi-line value count on their own."""
+    # shortcut: only the literal value is masked, not an encoding of it (base64, URL); add those if a job ever prints one
+    words = sorted({w.encode() for v in secrets.values() for w in [v, *v.splitlines()] if len(w) >= 6}, key=len, reverse=True)
+    if words:
+        data = log.read_bytes()
+        for w in words:
+            data = data.replace(w, b"***")
+        log.write_bytes(data)
+
+
+def assets(tar_gz, limit=30):
+    """(name, bytes) for the regular files in an artifact tar, by base name. Reads members; never unpacks to disk or follows a link."""
+    # shortcut: a file is held in memory while it is uploaded; stream it if artifacts grow past a few hundred MB
+    with tarfile.open(tar_gz, "r:gz") as t:
+        seen = set()
+        for m in t:
+            name = re.sub(r"[^\w.+-]", "_", m.name.rstrip("/").rsplit("/", 1)[-1])[:200]
+            if m.isfile() and name.strip("._") and name not in seen and len(seen) < limit:
+                seen.add(name)
+                yield name, t.extractfile(m).read()
 
 
 class Controller:
-    def __init__(self, store, source, report=None):
-        """`source(repo, sha)` returns a local repository that has the commit. `report(row)` publishes a state change."""
-        self.store, self.source, self.report = store, source, report
+    def __init__(self, store, source, report=None, release=None):
+        """`source(repo, sha)` returns a local repository that has the commit. `report(row)` publishes a state change.
+        `release(row, artifact_path)` attaches a tag job's artifacts to a release and returns a note."""
+        self.store, self.source, self.report, self.release = store, source, report, release
+        # the limits are module-wide because the spec parser and the workers read them too; one controller per process
+        LIMITS.update({k: v for k, v in store.cfg.get("ci", {}).get("limits", {}).items() if k in LIMITS and type(v) is int and v > 0})
         self.root = store.root / "ci"
         for d in ("logs", "artifacts", "tmp"):
             (self.root / d).mkdir(parents=True, exist_ok=True)
@@ -264,11 +321,11 @@ class Controller:
         self.q(f"UPDATE ci SET {', '.join(k + '=?' for k in kw)} WHERE id=?", *kw.values(), jid)
 
     # queue ----------------------------------------------------------------
-    def submit(self, repo, sha, ref, event, jobs, trusted, only=None):
+    def submit(self, repo, sha, ref, event, jobs, trusted, only=None, changed=None):
         ids, now = [], time.time()
         with self.dblock:
             for name, spec in jobs.items():
-                if only and name != only or (event == "push" and not wanted(spec, ref)):
+                if only and name != only or (event == "push" and not wanted(spec, ref, changed)):
                     continue
                 self.q("INSERT INTO ci(repo,sha,ref,event,name,spec,trusted,state,queued) VALUES(?,?,?,?,?,?,?,'queued',?)",
                        repo, sha, ref, event, name, json.dumps(spec | {"name": name}), int(trusted), now)
@@ -312,12 +369,21 @@ class Controller:
 
     # one job ---------------------------------------------------------------
     def execute(self, jid, w):
-        conclusion, note, art = "failure", "", None
+        conclusion, note, art, again = "failure", "", None, False
         try:
             conclusion, note, art = self.attempt(jid, w)
+            row = self.q("SELECT * FROM ci WHERE id=?", jid)[0]
+            if conclusion == "success" and self.release and art and (self.root / "artifacts" / art).is_file() and json.loads(row["spec"]).get("release") \
+                    and row["ref"].startswith("refs/tags/") and row["trusted"]:
+                try:
+                    note = self.release(row, self.root / "artifacts" / art)
+                except Exception as e:  # the build is fine and kept; running it again would not help the upload
+                    conclusion, note = "failure", f"built, but the release upload failed: {str(e)[:250]}"
         except Exception as e:  # a broken job must not take the scheduler down with it
             what = "the worker did not answer in time" if isinstance(e, subprocess.TimeoutExpired) else str(e)[:300]
             conclusion, note = "failure", f"cci: {type(e).__name__}: {what}"
+            # the worker or the network let the job down, not its own commands: one more try, like after a controller restart
+            again = not isinstance(e, SpecError) and self.q("SELECT attempt FROM ci WHERE id=?", jid)[0]["attempt"] < 2
         finally:
             try:
                 w.run(f"rm -rf {w.root}/jobs/cci-{jid} {w.root}/jobs/cci-{jid}.tar" if w.windows else
@@ -327,7 +393,9 @@ class Controller:
             row = self.q("SELECT conclusion, note FROM ci WHERE id=?", jid)[0]
             if row["conclusion"] == "cancelled":
                 conclusion, note = "cancelled", row["note"]
-            if not self.stopping:  # on shutdown the row stays 'running', and recover() queues it again
+            if again and conclusion != "cancelled" and not self.stopping:
+                self.set(jid, state="queued", worker=None, conclusion=None, note=f"trying again after: {note}"[:300])
+            elif not self.stopping:  # on shutdown the row stays 'running', and recover() queues it again
                 self.set(jid, state="done", conclusion=conclusion, note=note, artifact=art, ended=time.time())
             with self.lock:
                 self.live.pop(jid, None)
@@ -336,8 +404,10 @@ class Controller:
         r = self.q("SELECT * FROM ci WHERE id=?", jid)[0]
         spec = json.loads(r["spec"])
         bundle, log = self.root / "tmp" / f"{jid}.tar", self.root / "logs" / f"{jid}.log"
+        # Only trusted commits get secrets: a branch anyone may push must not be able to print them. Others run without.
+        secrets = load_secrets(r["repo"], spec["secrets"]) if spec.get("secrets") and r["trusted"] else {}
         try:
-            pack(self.source(r["repo"], r["sha"]), r["sha"], spec, bundle, WIN_ENTRY if w.windows else ENTRY)
+            pack(self.source(r["repo"], r["sha"]), r["sha"], spec, bundle, WIN_ENTRY if w.windows else ENTRY, secrets)
             if w.windows:
                 w.upload(bundle, f"{w.root}/jobs/cci-{jid}.tar")
             with open(os.devnull if w.windows else bundle, "rb") as src, open(log, "wb") as out:
@@ -346,6 +416,8 @@ class Controller:
                 why = self.pump(jid, p, out, time.time() + spec["timeout"] * 60 + 600)
         finally:
             bundle.unlink(missing_ok=True)
+            if secrets and log.exists():
+                mask(log, secrets)
         if why:
             return "failure", why, None
         if w.windows:

@@ -57,7 +57,7 @@ GitHub <- poll, fetch, check runs -> controller (credentials, SQLite queue, logs
                                      worker VM (no credentials) -> one throwaway container per job
 ```
 
-**The controller has the secrets, the worker has the risk.** The controller fetches a commit with a token limited to one repository, packs it as a shallow git repository and sends it over ssh. The worker never sees a GitHub token. It returns a log and an artifact tar, which the controller stores without opening.
+**The controller has the secrets, the worker has the risk.** The controller fetches a commit with a token limited to one repository, packs it as a shallow git repository and sends it over ssh. The worker never sees a GitHub token. It returns a log and an artifact tar, which the controller stores without unpacking; for a release it reads the regular files out of the tar and nothing else. A job's own secrets do go to the worker, but only with a trusted commit, inside the bundle of that one job, and never to a Windows worker.
 
 **A VM, then a container.** Jobs run other people's code: dependencies, build scripts, test fixtures. A container on the shared GPU host would put a kernel bug between that code and everyone's research data, so the containers live in a VM. Inside it each job has its own container, network and user namespace, and CPU, memory, disk, process and time limits. The network filter sits on the host side of the virtual network card, where root in the VM cannot reach it.
 
