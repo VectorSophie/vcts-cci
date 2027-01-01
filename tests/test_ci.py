@@ -310,6 +310,26 @@ class Features(unittest.TestCase):
         self.assertEqual(json.loads(next(b for m, p, b in calls if p.endswith("access_tokens")))["permissions"]["contents"], "write")
         self.assertEqual(json.loads(next(b for m, p, b in calls if p == "/repos/o/r/releases"))["draft"], True)
 
+    def test_review_comment_goes_on_the_open_pr_and_is_rewritten(self):
+        a, calls, comments = app.App.__new__(app.App), [], []
+        a.token = lambda repo, contents="read", pulls=None: calls.append(("token", pulls)) or "t"
+
+        def call(method, path, body=None, token=None, etag=False):
+            calls.append((method, path, body))
+            if path.endswith("/pulls"):
+                return [{"number": 4, "state": "open", "head": {"sha": "abc"}}, {"number": 5, "state": "closed", "head": {"sha": "abc"}},
+                        {"number": 6, "state": "open", "head": {"sha": "moved on"}}]
+            if method == "GET":
+                return [{"id": 1, "body": "someone else"}] + comments
+            comments[:] = [{"id": 2, "body": body["body"]}]
+        a.call = call
+        a.comment("o/r", "abc", "first")
+        a.comment("o/r", "abc", "second")
+        self.assertEqual(calls[0], ("token", "write"))
+        self.assertEqual([(m, p) for m, p, *_ in calls if m in ("POST", "PATCH")],
+                         [("POST", "/repos/o/r/issues/4/comments"), ("PATCH", "/repos/o/r/issues/comments/2")])
+        self.assertTrue(comments[0]["body"].endswith("second"))
+
     def test_limits_come_from_the_config(self):
         old = dict(ci.LIMITS)
         self.addCleanup(ci.LIMITS.update, old)

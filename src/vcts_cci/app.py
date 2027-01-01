@@ -54,15 +54,16 @@ class App:
                 return None
             raise RuntimeError(f"{method} {path}: {e.code} {e.read()[:200].decode(errors='replace')}")
 
-    def token(self, repo, contents="read"):
-        """A token for this one repository, with only what the controller uses. Only a release upload asks to write contents."""
-        tok, until = self.tokens.get((repo, contents), ("", 0))
+    def token(self, repo, contents="read", pulls=None):
+        """A token for this one repository, with only what the controller uses. Only a release upload asks to write contents,
+        and only a review comment asks for pull requests."""
+        tok, until = self.tokens.get((repo, contents, pulls), ("", 0))
         if time.time() > until - 300:
             inst = self.call("GET", f"/repos/{repo}/installation")["id"]
-            r = self.call("POST", f"/app/installations/{inst}/access_tokens",
-                          {"repositories": [repo.split("/")[1]], "permissions": {"checks": "write", "contents": contents, "metadata": "read"}})
+            perms = {"checks": "write", "contents": contents, "metadata": "read"} | ({"pull_requests": pulls} if pulls else {})
+            r = self.call("POST", f"/app/installations/{inst}/access_tokens", {"repositories": [repo.split("/")[1]], "permissions": perms})
             tok, until = r["token"], time.time() + 3600
-            self.tokens[(repo, contents)] = (tok, until)
+            self.tokens[(repo, contents, pulls)] = (tok, until)
         return tok
 
     def release(self, row, artifact):
@@ -91,6 +92,21 @@ class App:
         """A finished, neutral check run: it informs and never blocks."""
         return self.call("POST", f"/repos/{repo}/check-runs", {"name": name, "head_sha": sha, "status": "completed", "conclusion": "neutral",
                          "output": {"title": title[:200], "summary": summary[:60000], "annotations": annotations[:50]}}, self.token(repo))["id"]
+
+    def comment(self, repo, sha, body):
+        """Put `body` on every open pull request whose head is `sha`, as one comment that later pushes rewrite.
+        Needs the App's "Pull requests: read and write"; without it this raises and the check run stands alone."""
+        tok, mark = self.token(repo, pulls="write"), "<!-- cci review -->"
+        for pr in self.call("GET", f"/repos/{repo}/commits/{sha}/pulls", token=tok):
+            if pr["state"] != "open" or pr["head"]["sha"] != sha:
+                continue
+            path = f"/repos/{repo}/issues/{pr['number']}/comments"
+            # shortcut: looks at the first 100 comments only, so a very long thread gets a second comment; page if that happens
+            mine = [c["id"] for c in self.call("GET", path + "?per_page=100", token=tok) if mark in (c["body"] or "")]
+            if mine:
+                self.call("PATCH", f"/repos/{repo}/issues/comments/{mine[0]}", {"body": f"{mark}\n{body}"[:60000]}, tok)
+            else:
+                self.call("POST", path, {"body": f"{mark}\n{body}"[:60000]}, tok)
 
     def report(self, row, log):
         body = {"name": f"cci / {row['name']}", "head_sha": row["sha"], "external_id": str(row["id"]),
@@ -281,6 +297,13 @@ def reviewer(app, source, store, lock, prof, name, repos):
         if change.omitted:
             summary += "\n\nNot reviewed:\n" + "\n".join(f"- `{p}`: {why}" for p, why in change.omitted[:30])
         app.annotate(repo, sha, "cci / review", f"{len(shown)} finding(s)", summary, notes)
+        body = f"**cci review of `{sha[:8]}`**: {summary}" + "".join(
+            f"\n\n**`{f['file']}:{f['line_start']}`** ({f['severity']} {f['category']}) {github.clean(f['issue'])}\n\n{github.clean(f['failure'])}"
+            f"\n\n`cci feedback {f['id']} accepted|false_positive|rejected`" for f in shown)
+        try:
+            app.comment(repo, sha, body)
+        except Exception as e:  # the App may not have the permission; the check run is already up
+            print(f"no review comment on {repo}@{sha[:8]}: {type(e).__name__}: {str(e)[:150]}", flush=True)
 
     def work():
         while True:

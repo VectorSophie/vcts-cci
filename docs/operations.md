@@ -173,10 +173,12 @@ What stays on GitHub: Windows and macOS builds, ARM, anything with signing or pu
 
 With `review` set, every branch push of a listed repository is reviewed from the commit it shares with its previous head (or with the default branch) and published as a check named `cci / review`. It is always neutral: findings are annotations on the changed lines, and each carries the `cci feedback ID label` command that mutes it. Reviews run one at a time. `cci` still never loads a model: a review waits, up to half a day, until the model answers. Reviews that had not started are lost when the controller restarts.
 
+When the pushed commit is the head of an open pull request, the same findings also go on it as one comment, which the next push rewrites. This needs the GitHub App's "Pull requests: read and write" permission; without it the controller logs `no review comment` and the check stands alone.
+
 `lenses = ["", "logic", "failure", "boundary", "contract"]` in a model's table runs one pass per lens over the same code and shows overlapping findings once. It costs that many times the calls.
 
 ## Not built
 
-CI has no services beside a job, no Docker inside a job, no matrix and no dependencies between jobs. There is no macOS worker. Releases are drafts that a person publishes. The reviewer's check does not block anything and it posts no pull request comments.
+CI has no services beside a job, no Docker inside a job, no matrix and no dependencies between jobs. There is no macOS worker. Releases are drafts that a person publishes. The reviewer's check does not block anything.
 
 There is no timer and no training job. Before nightly training is switched on it needs, at least: a lock and job record as `Store.job` has now, a stop time inside the 00:00 to 06:00 KST window, a GPU reservation through the host's existing queue, a promotion gate on held-out cases, and a rollback that has been exercised.
