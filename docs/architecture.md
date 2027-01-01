@@ -25,7 +25,7 @@ git change -> files and numbered hunks -> context within a token budget -> model
 
 **No embeddings.** Nothing measured so far needs them.
 
-**The model's own port, never the router.** The GPU host runs a router that evicts one model to load another. `cci` tunnels to the port of the model itself, so if the model is not loaded the review fails with a message and nobody's job is disturbed.
+**The model's own port, never the router.** The GPU host runs a router that evicts one model to load another. `cci` tunnels to the port of the model itself, so if the model is not loaded the review fails with a message and nobody's job is disturbed. The one exception is asked for by a person: `cci ci review off` or `halt` tells the router to unload the review model, when the profile names the address for that.
 
 **Servers are children of the review.** There is no daemon and no pid file. The tunnel or llama-server ends with the command, and the kernel stops it if the command is killed. A lock file keeps two local models from loading together.
 

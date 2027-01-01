@@ -48,7 +48,7 @@ app_key = "~/.config/vcts-cci/app.pem"     # mode 600
 repos = ["owner/name"]                     # nothing else is polled
 poll_seconds = 15                          # default 60; an unchanged answer does not count against the rate limit
 review = true                              # or a list of repos: a neutral "cci / review" check on every branch push
-review_model = "general"                   # a [models.NAME]; default general
+review_model = "general"                   # a [models.NAME]; default general. `unload = "URL"` in that table: see below
 limits = { log_days = 365 }                # any row of the table of limits below, by its key in ci.LIMITS
 ```
 
@@ -145,7 +145,7 @@ A worker with less than 30 GB free gets no jobs.
 
 ### GitHub App
 
-Create it at `https://github.com/settings/apps/new?name=vcts-cci&public=false&webhook_active=false&checks=write&contents=read&metadata=read`, generate a private key, install the App on the chosen repositories only, and put the id and key path in the config. Uninstalling it or deleting the key revokes everything.
+Create it at `https://github.com/settings/apps/new?name=vcts-cci&public=false&webhook_active=false&checks=write&contents=read&metadata=read&pull_requests=write`, generate a private key, install the App on the chosen repositories only, and put the id and key path in the config. Uninstalling it or deleting the key revokes everything. *Pull requests: read and write* is only for the reviewer's comment and whole-pull-request reviews, and *Contents: read and write* only for releases; leave either out and that feature alone stops, with a line in the log or a note on the job.
 
 `ops/cci.service` is a user unit for `cci ci serve`. Copy it to `~/.config/systemd/user/`, then `systemctl --user enable --now cci`. It needs `loginctl enable-linger` to run while you are logged out. For the VM to return after a reboot, run `virsh -c qemu:///system autostart cci-worker` and `virsh -c qemu:///system pool-autostart cci`. To stop everything: `systemctl --user disable --now cci`. The configuration is read at start, so restart the unit after changing `repos`.
 
