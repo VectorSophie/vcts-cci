@@ -267,17 +267,23 @@ def queue(c, source, repo, heads, default, compare=None, review=None):
 
 
 def OFF():
-    """While this file exists, reviews wait: `cci ci review off|on`."""
+    """`cci ci review off|halt|on` writes or removes this file; the reviewer reads it before each review."""
     return config_path().with_name("review.off")
+
+
+def state():
+    """"" when reviews run, "halt" when pushes wait for the next `on`, "off" when they are not reviewed at all."""
+    return (OFF().read_text().strip() or "off") if OFF().exists() else ""
 
 
 def reviewer(app, source, store, lock, prof, name, repos):
     """`review(repo, base, sha, ref)` for the poller: reviews each push in the background and publishes a neutral check run.
 
-    One at a time, so the model serves one review. shortcut: the waiting list is in memory, so a restart drops reviews that
-    had not started; keep it in the database if that ever loses one that mattered."""
-    import queue as _q
-    todo = _q.Queue()
+    One at a time, so the model serves one review. The waiting list is the `review_todo` table, one row a branch: a later push
+    moves the row's head and keeps its base, so a branch that waited is reviewed once, up to its newest commit."""
+    def db(sql, *a):
+        with lock:  # the controller's threads share this connection
+            return store.db.execute(sql, a).fetchall()
 
     def pr_base(repo, sha):
         """Where the open pull request headed by `sha` left its target branch, or None when there is no such pull request."""
@@ -324,18 +330,29 @@ def reviewer(app, source, store, lock, prof, name, repos):
 
     def work():
         while True:
-            *args, since = todo.get()
+            mode = state()
+            if mode == "off":
+                db("DELETE FROM review_todo")
+            elif mode == "halt":  # time spent halted does not count towards the wait for the model
+                db("UPDATE review_todo SET since=?", time.time())
+            row = None if mode else next(iter(db("SELECT repo, ref, base, sha, since FROM review_todo ORDER BY since LIMIT 1")), None)
+            if not row:
+                time.sleep(15)
+                continue
+            repo, ref, base, sha, since = row
             try:
-                if OFF().exists():
-                    raise ModelError("reviews are turned off (cci ci review on)")
-                one(*args)
+                one(repo, base, sha, ref)
             except ModelError as e:  # cci never loads the model itself: wait for someone to, for half a day
                 if time.time() - since < 12 * 3600:
                     time.sleep(300)
-                    todo.put((*args, since))
-                else:
-                    print(f"review of {args[0]}@{args[2][:8]} dropped, the model never came: {str(e)[:150]}", flush=True)
+                    continue
+                print(f"review of {repo}@{sha[:8]} dropped, the model never came: {str(e)[:150]}", flush=True)
             except (Exception, SystemExit) as e:  # a broken review must not stop CI; SystemExit is how git reports
-                print(f"review of {args[0]}@{args[2][:8]} skipped: {type(e).__name__}: {str(e)[:200]}", flush=True)
+                print(f"review of {repo}@{sha[:8]} skipped: {type(e).__name__}: {str(e)[:200]}", flush=True)
+            db("DELETE FROM review_todo WHERE repo=? AND ref=? AND sha=?", repo, ref, sha)  # a push that came meanwhile stays
+
+    def add(repo, base, sha, ref):
+        if repos is True or repo in repos:
+            db("INSERT INTO review_todo VALUES(?,?,?,?,?) ON CONFLICT(repo, ref) DO UPDATE SET sha=excluded.sha", repo, ref, base, sha, time.time())
     threading.Thread(target=work, daemon=True).start()
-    return lambda repo, base, sha, ref: todo.put((repo, base, sha, ref, time.time())) if repos is True or repo in repos else None
+    return add

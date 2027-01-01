@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS finding(id INTEGER PRIMARY KEY, review INTEGER REFERE
 CREATE INDEX IF NOT EXISTS finding_fp ON finding(fp);
 CREATE TABLE IF NOT EXISTS feedback(id INTEGER PRIMARY KEY, at REAL, finding INTEGER NOT NULL REFERENCES finding(id),
   label TEXT NOT NULL, note TEXT, fix_commit TEXT);
+CREATE TABLE IF NOT EXISTS review_todo(repo TEXT, ref TEXT, base TEXT, sha TEXT, since REAL, PRIMARY KEY(repo, ref));
 CREATE TABLE IF NOT EXISTS artifact(path TEXT PRIMARY KEY, kind TEXT, owner TEXT, source TEXT, bytes INTEGER,
   status TEXT, created REAL, used REAL);
 CREATE TABLE IF NOT EXISTS job(id INTEGER PRIMARY KEY, kind TEXT, pid INTEGER, born TEXT, started REAL, ended REAL,

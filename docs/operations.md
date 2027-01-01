@@ -171,11 +171,11 @@ What stays on GitHub: Windows and macOS builds, ARM, anything with signing or pu
 
 ### The reviewer as a check
 
-With `review` set, every branch push of a listed repository is reviewed from the commit it shares with its previous head (or with the default branch) and published as a check named `cci / review`. It is always neutral: findings are annotations on the changed lines, and each carries the `cci feedback ID label` command that mutes it. Reviews run one at a time. `cci` still never loads a model: a review waits, up to half a day, until the model answers. Reviews that had not started are lost when the controller restarts.
+With `review` set, every branch push of a listed repository is reviewed from the commit it shares with its previous head (or with the default branch) and published as a check named `cci / review`. It is always neutral: findings are annotations on the changed lines, and each carries the `cci feedback ID label` command that mutes it. Reviews run one at a time. `cci` still never loads a model: a review waits, up to half a day, until the model answers.
 
 When the pushed commit is the head of an open pull request, the same findings also go on it as one comment, which the next push rewrites. This needs the GitHub App's "Pull requests: read and write" permission; without it the controller logs `no review comment` and the check stands alone. With that permission a pull request is also reviewed whole on every push, from where it left its target branch, so the comment always covers all of it; this costs model time in proportion to the pull request, not the push.
 
-`cci ci review off` makes reviews wait (up to half a day each) and `cci ci review on` lets them run again; neither needs a restart, and a review in progress finishes. If the review model's profile has `unload = "URL"`, `off` also sends it an empty POST so the model's server gives its GPU back at once, for example `http://HOST:8013/api/models/unload/NAME` on llama-swap.
+`cci ci review halt` makes reviews wait for the next `cci ci review on`, however long that is and across restarts; a branch pushed several times meanwhile is reviewed once, up to its newest commit. `cci ci review off` stops reviewing: pushes made while it is off are never reviewed, and any that waited are dropped. None of these needs a restart, and a review in progress finishes. If the review model's profile has `unload = "URL"`, `off` and `halt` also send it an empty POST so the model's server gives its GPU back at once, for example `http://HOST:8013/api/models/unload/NAME` on llama-swap.
 
 `lenses = ["", "logic", "failure", "boundary", "contract"]` in a model's table runs one pass per lens over the same code and shows overlapping findings once. It costs that many times the calls.
 
