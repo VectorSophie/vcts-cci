@@ -61,5 +61,6 @@ With Qwen4-35B-A3B it finds 44 of 45 planted bugs in small synthetic changes wit
 - [Architecture](docs/architecture.md)
 - [Evaluation](docs/evaluation.md)
 - [Operations](docs/operations.md)
+- [Contributing](CONTRIBUTING.md)
 
 MIT licensed.
